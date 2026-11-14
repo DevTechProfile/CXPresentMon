@@ -1021,6 +1021,96 @@ TEST_CLASS(ComputeMetricsForPresentTests)
         }
     };
 
+    // Frame generation that does not type its frames (DLSS-G through Streamline): every
+    // frame is an application frame, but only the real ones carry a PC latency
+    // simulation start.
+    TEST_CLASS(UntypedFrameGenerationAnimationTests)
+    {
+        static FrameData MakeAppPresent(uint64_t presentStartTime, uint64_t screenTime, uint64_t pclSimStartTime)
+        {
+            FrameData f{};
+            f.presentStartTime = presentStartTime;
+            f.timeInPresent = 100;
+            f.readyTime = presentStartTime + 200;
+            f.finalState = PresentResult::Presented;
+            f.pclSimStartTime = pclSimStartTime;
+            f.displayed.PushBack({ FrameType::Application, screenTime });
+            return f;
+        }
+
+        static void Bootstrap(const QpcConverter& qpc, UnifiedSwapChain& swapChain)
+        {
+            FrameData bootstrap{};
+            bootstrap.presentStartTime = 1;
+            bootstrap.timeInPresent = 1;
+            bootstrap.readyTime = 1;
+            bootstrap.finalState = PresentResult::Presented;
+            (void)swapChain.ProcessPresent(qpc, std::move(bootstrap));
+        }
+
+    public:
+        TEST_METHOD(PcLatency_UntypedGeneratedFrames_KeepOneAnimationTimeline)
+        {
+            // Real frames every 1000 ticks of simulation, one generated frame between
+            // them, a display change every 500 ticks. The generated frames must not switch
+            // the animation source to CPU start: each switch started a new timeline and
+            // left every row without animation metrics.
+            QpcConverter qpc(10'000'000, 0);
+            UnifiedSwapChain swapChain{};
+            Bootstrap(qpc, swapChain);
+
+            std::vector<ProcessPresentRow> rows;
+            for (uint64_t i = 0; i < 12; ++i) {
+                const bool real = (i % 2) == 0;
+                auto out = swapChain.ProcessPresent(qpc, MakeAppPresent(
+                    10'000 + i * 500, 20'000 + i * 500, real ? 9'000 + i * 500 : 0));
+                rows.insert(rows.end(), out.begin(), out.end());
+            }
+
+            // The first real frame starts the timeline; every later row, real or
+            // generated, has animation metrics on that one timeline.
+            Assert::AreEqual(size_t(11), rows.size());
+            Assert::IsFalse(HasMetricValue(rows[0].computed.metrics.msAnimationError));
+            for (size_t r = 1; r < rows.size(); ++r) {
+                Assert::AreEqual(uint64_t(20'000 + r * 500), rows[r].computed.metrics.screenTimeQpc);
+                Assert::IsTrue(HasMetricValue(rows[r].computed.metrics.msAnimationError));
+                Assert::IsTrue(HasMetricValue(rows[r].computed.metrics.msAnimationTime));
+                AssertAreEqualWithinTolerance(0.0, rows[r].computed.metrics.msAnimationError, 0.0001);
+                AssertAreEqualWithinTolerance(
+                    rows[r - 1].computed.metrics.msAnimationTime + 0.05,
+                    rows[r].computed.metrics.msAnimationTime, 0.0001);
+            }
+        }
+
+        TEST_METHOD(PcLatency_LongRunWithoutSimStart_SwitchesToCpuStart)
+        {
+            // Application frames without PC latency data for longer than any frame
+            // generation burst are a real change of source: the held rows are released
+            // and the timeline continues on CPU start, instead of holding rows forever.
+            QpcConverter qpc(10'000'000, 0);
+            UnifiedSwapChain swapChain{};
+            Bootstrap(qpc, swapChain);
+
+            std::vector<ProcessPresentRow> rows;
+            for (uint64_t i = 0; i < 15; ++i) {
+                auto out = swapChain.ProcessPresent(qpc, MakeAppPresent(
+                    10'000 + i * 500, 20'000 + i * 500, i == 0 ? 9'000 : 0));
+                rows.insert(rows.end(), out.begin(), out.end());
+            }
+
+            // Origin, the eight held rows (released without animation metrics at the
+            // switch), the CPU start origin, and the CPU start rows after it; only the
+            // last frame still waits for its display lookahead.
+            Assert::AreEqual(size_t(14), rows.size());
+            for (size_t r = 0; r < 10; ++r) {
+                Assert::IsFalse(HasMetricValue(rows[r].computed.metrics.msAnimationError));
+            }
+            for (size_t r = 10; r < rows.size(); ++r) {
+                Assert::IsTrue(HasMetricValue(rows[r].computed.metrics.msAnimationError));
+            }
+        }
+    };
+
     TEST_CLASS(DisplayedDroppedDisplayedSequenceTests)
     {
     public:
@@ -6418,8 +6508,19 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             p2.finalState = PresentResult::Presented;
             p2.displayed.PushBack({ FrameType::Application, 110'000 });
 
-            auto p1_rows = swapChain.ProcessPresent(qpc, std::move(p2));
-            Assert::AreEqual(size_t(1), p1_rows.size());
+            // A displayed frame without a PC latency simulation start waits in the open
+            // animation interval for the next frame that has one: it may be a generated
+            // frame of frame generation that does not type its frames. Its PC latency is
+            // computed when it is released, from the same state as before.
+            Assert::AreEqual(size_t(0), swapChain.ProcessPresent(qpc, std::move(p2)).size());
+
+            FrameData p3{};
+            p3.pclSimStartTime = 100'000;
+            p3.finalState = PresentResult::Presented;
+            p3.displayed.PushBack({ FrameType::Application, 130'000 });
+
+            auto p1_rows = swapChain.ProcessPresent(qpc, std::move(p3));
+            Assert::AreEqual(size_t(2), p1_rows.size());
             Assert::AreEqual(uint64_t(90'000), p1_rows[0].computed.metrics.screenTimeQpc);
 
             double expectedLatency = emaAfterP0 + qpc.DeltaSignedMilliSeconds(fallbackSimStart, 90'000);
