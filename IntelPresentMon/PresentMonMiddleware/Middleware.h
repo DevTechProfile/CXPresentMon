@@ -28,7 +28,7 @@ namespace pmon::mid
 		Middleware& operator=(const Middleware&) = delete;
 		Middleware(Middleware&&);
 		Middleware& operator=(Middleware&&);
-		~Middleware();
+		~Middleware() noexcept;
 		const PM_INTROSPECTION_ROOT* GetIntrospectionData();
 		void FreeIntrospectionData(const PM_INTROSPECTION_ROOT* pRoot);
 		void StartTracking(uint32_t processId);
@@ -49,6 +49,10 @@ namespace pmon::mid
 		uint32_t StartEtlLogging();
 		std::string FinishEtlLogging(uint32_t etlLogSessionHandle);
 		bool ServiceConnected() const;
+		const std::string& GetServiceProductVersion() const;
+		const std::string& GetServiceBuildId() const;
+		const std::string& GetServiceBuildTime() const;
+		const std::string& GetServiceBuildConfig() const;
 	private:
 		struct QueryMetricKey
 		{

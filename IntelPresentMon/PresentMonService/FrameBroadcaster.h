@@ -19,11 +19,11 @@ namespace pmon::svc
 	public:
         using Segment = ipc::OwnedDataSegment<ipc::FrameDataStore>;
         FrameBroadcaster(ipc::ServiceComms& comms) : comms_{ comms } {}
-		std::shared_ptr<Segment> RegisterTarget(uint32_t pid, bool isPlayback, bool isBackpressured)
+		ipc::FrameDataSegmentRef RegisterTarget(uint32_t pid, bool isPlayback, bool isBackpressured)
 		{
             std::lock_guard lk{ mtx_ };
-            auto pSegment = comms_.CreateOrGetFrameDataSegment(pid, isBackpressured);
-            auto& store = pSegment->GetStore();
+            auto ref = comms_.CreateOrGetFrameDataSegment(pid, isBackpressured);
+            auto& store = ref.segment->GetStore();
             auto& book = store.bookkeeping;
             // init bookkeeping only once and only here
             if (!book.bookkeepingInitComplete) {
@@ -52,7 +52,7 @@ namespace pmon::svc
                     pmlog_warn("Process exited right as it was being initialized").pmwatch(pid);
                 }
             }
-            return pSegment;
+            return ref;
 		}
         void Broadcast(const PresentEvent& present, std::optional<uint32_t> timeoutMs = {})
 		{
@@ -65,9 +65,18 @@ namespace pmon::svc
                 pSegment = comms_.GetFrameDataSegment(present.ProcessId);
             }
             if (pSegment) {
-                pSegment->GetStore().frameData.Push(FrameData::CopyFrameData(present));
+                if (!pSegment->GetStore().frameData.Push(FrameData::CopyFrameData(present), timeoutMs)) {
+                    pmlog_warn("Frame broadcast push timed out under backpressure")
+                        .pmwatch(present.ProcessId);
+                }
             }
 		}
+        void ReleaseAllBackpressure()
+        {
+            for (auto pid : GetPids()) {
+                UpdateReadSerial(pid, GetCurrentWriteSerial(pid).value_or(0));
+            }
+        }
         // Update the single consumer cursor for a backpressured playback ring. Playback
         // backpressure is SPSC: one producer in the service and one owning client reader.
         void UpdateReadSerial(uint32_t pid, uint64_t effectiveSerial)
@@ -112,6 +121,11 @@ namespace pmon::svc
             std::lock_guard lk{ mtx_ };
             return comms_.GetFramePids();
 		}
+        std::optional<std::string> GetFrameSegmentName(uint32_t pid) const
+        {
+            std::lock_guard lk{ mtx_ };
+            return comms_.GetFrameSegmentName(pid);
+        }
         const ipc::ShmNamer& GetNamer() const
         {
             return comms_.GetNamer();

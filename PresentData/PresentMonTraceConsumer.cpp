@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2017-2026 Intel Corporation
+// Copyright (C) 2017-2026 Intel Corporation
 // Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved
 // SPDX-License-Identifier: MIT
 
@@ -2451,7 +2451,8 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
                 if (isSuccessor && present->WaitingForFrameId && p2->FrameId == present->FrameId) {
                     auto it = std::find_if(p2->Displayed.begin(), p2->Displayed.end(),
                         [](const std::pair<FrameType, uint64_t>& p) {
-                            return p.first == FrameType::Intel_XEFG;
+                            return p.first == FrameType::Intel_XEFG ||
+                                   p.first == FrameType::AMD_FSR_FG;
                         });
                     if (it != p2->Displayed.end()) {
                         // Propagate the Present information attached to the generated frame
@@ -3040,6 +3041,7 @@ void PMTraceConsumer::HandleProcessEvent(EVENT_RECORD* pEventRecord)
             mMetadata.GetEventData(pEventRecord, desc, _countof(desc));
             event.ProcessId    = desc[0].GetData<uint32_t>();
             event.IsStartEvent = false;
+            event.IsEndRundown = hdr.EventDescriptor.Opcode == EVENT_TRACE_TYPE_DC_END;
 
             // Clean up PC Latency and AppTiming tracking data for this process to prevent memory leaks.
             if (mTrackPcLatency) {

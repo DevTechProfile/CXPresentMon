@@ -9,10 +9,13 @@
 #include "../CommonUtilities/log/ErrorCodeResolver.h"
 #include "../CommonUtilities/win/HrErrorCodeProvider.h"
 #include "../PresentMonAPIWrapperCommon/PmErrorCodeProvider.h"
+#include "../CommonUtilities/win/WinAPI.h"
 #include "../CommonUtilities/log/CopyDriver.h"
 #include "../CommonUtilities/log/DiagnosticDriver.h"
+#include "../CommonUtilities/log/Log.h"
 #include "LogSetup.h"
 #include <memory>
+#include <mutex>
 
 
 namespace pmon::util::log
@@ -37,9 +40,13 @@ namespace pmon::util::log
 
 		// creates a copy channel to copy entries to a channel in the same process (useful when the channel
 		// is in a different module/heap)
-		std::shared_ptr<IChannel> MakeCopyChannel_(std::shared_ptr<IChannel> pCopyTargetChannel) noexcept
+		std::shared_ptr<IChannel> MakeCopyChannel_(IChannel* pCopyTargetChannel,
+			HostLogEntryForwardFn forwardFn) noexcept
 		{
 			try {
+				if (!pCopyTargetChannel) {
+					return {};
+				}
 				// channel
 				auto pChannel = std::make_shared<Channel>();
 				// error resolver
@@ -47,7 +54,7 @@ namespace pmon::util::log
 				// make and add the line-tracking policy
 				pChannel->AttachComponent(std::make_shared<LinePolicy>());
 				// configure drivers
-				pChannel->AttachComponent(std::make_shared<CopyDriver>(std::move(pCopyTargetChannel)));
+				pChannel->AttachComponent(std::make_shared<CopyDriver>(pCopyTargetChannel, forwardFn), "drv:copy");
 				return pChannel;
 			}
 			catch (...) {
@@ -111,7 +118,22 @@ namespace pmon::util::log
 				return {};
 			}
 		}
+		// create a channel with no drivers, used as the base for middleware-local outputs
+		std::shared_ptr<IChannel> MakeBaseChannel_()
+		{
+			auto pChannel = std::make_shared<Channel>();
+			pChannel->AttachComponent(MakeErrorCodePolicy_());
+			pChannel->AttachComponent(std::make_shared<LinePolicy>());
+			return pChannel;
+		}
+		// state for middleware-local outputs
+		std::mutex localOutputMtx_;
+		std::weak_ptr<IChannelComponent> pLocalFileDriver_;
+		std::filesystem::path localFilePath_;
 		// creates a null channel and configures logging to be disabled as much as possible
+		// NOTE: by design (external API clients get no logging unless requested), entries
+		// emitted before a host configures outputs (link, Setup*, pmSetMiddlewareLogOutput_)
+		// are dropped; the kernel configures in the same call that first loads the dll
 		std::shared_ptr<IChannel> MakeNullChannel_()
 		{
 			return {};
@@ -123,12 +145,24 @@ namespace pmon::util::log
 		return GetDefaultChannelWithFactory(MakeNullChannel_);
 	}
 
-	void SetupCopyChannel(std::shared_ptr<IChannel> pCopyTargetChannel) noexcept
+	void SetupCopyChannel(IChannel* pCopyTargetChannel, HostLogEntryForwardFn forwardFn) noexcept
 	{
 		// reset logging level when channel is explicitly requested
 		GlobalPolicy::Get().SetLogLevelDefault();
 		GlobalPolicy::Get().SetTraceLevelDefault();
-		InjectDefaultChannel(MakeCopyChannel_(std::move(pCopyTargetChannel)));
+		FlushEntryPoint();
+		SeverCopyLoggingBridge();
+		InjectDefaultChannel(MakeCopyChannel_(pCopyTargetChannel, forwardFn));
+	}
+
+	void SeverCopyLoggingBridge() noexcept
+	{
+		try {
+			if (auto pChan = GetDefaultChannel()) {
+				pChan->AttachComponent({}, "drv:copy");
+			}
+		}
+		catch (...) {}
 	}
 
 	void SetupODSChannel(Level logLevel, Level stackTraceLevel, bool exceptionTrace) noexcept
@@ -136,6 +170,7 @@ namespace pmon::util::log
 		GlobalPolicy::Get().SetLogLevel(logLevel);
 		GlobalPolicy::Get().SetTraceLevel(stackTraceLevel);
 		GlobalPolicy::Get().SetExceptionTrace(exceptionTrace);
+		SeverCopyLoggingBridge();
 		InjectDefaultChannel(MakeODSChannel_());
 	}
 
@@ -146,6 +181,7 @@ namespace pmon::util::log
 		try {
 			pDiagnostics_ = std::make_shared<log::DiagnosticDriver>(pConfig);
 			// attach to existing channel if present
+			SeverCopyLoggingBridge();
 			InjectDefaultChannel(MakeDiagnosticChannel_(pDiagnostics_, pConfig->enableSynchronousLogging));
 			// set global logging policy based on the configuration
 			GlobalPolicy::Get().SetLogLevel((Level)pConfig->filterLevel);
@@ -165,7 +201,58 @@ namespace pmon::util::log
 		GlobalPolicy::Get().SetLogLevel(logLevel);
 		GlobalPolicy::Get().SetTraceLevel(stackTraceLevel);
 		GlobalPolicy::Get().SetExceptionTrace(exceptionTrace);
+		SeverCopyLoggingBridge();
 		InjectDefaultChannel(MakeFileChannel_(std::move(path)));
+	}
+
+	void SetLocalOutputs(const std::filesystem::path& filePath, bool debuggerOutput)
+	{
+		std::lock_guard lk{ localOutputMtx_ };
+		auto pChannel = GetDefaultChannel();
+		if (!pChannel) {
+			if (filePath.empty() && !debuggerOutput) {
+				return;
+			}
+			pChannel = MakeBaseChannel_();
+			InjectDefaultChannel(pChannel);
+		}
+		if (filePath.empty()) {
+			pChannel->AttachComponent({}, "drv:file");
+			pLocalFileDriver_.reset();
+			localFilePath_.clear();
+		}
+		else {
+			// skip reopening when our driver for this path is still attached
+			const auto pCurrent = pChannel->GetComponent("drv:file");
+			if (!pCurrent || pCurrent != pLocalFileDriver_.lock() || filePath != localFilePath_) {
+				auto pDriver = std::make_shared<BasicFileDriver>(std::make_shared<TextFormatter>(),
+					std::make_shared<SimpleFileStrategy>(filePath));
+				pChannel->AttachComponent(pDriver, "drv:file");
+				pLocalFileDriver_ = pDriver;
+				localFilePath_ = filePath;
+			}
+		}
+		if (!debuggerOutput) {
+			pChannel->AttachComponent({}, "drv:dbg");
+		}
+		else if (!pChannel->GetComponent("drv:dbg")) {
+			pChannel->AttachComponent(std::make_shared<MsvcDebugDriver>(
+				std::make_shared<TextFormatter>()), "drv:dbg");
+		}
+	}
+
+	LocalLogOutputs GetLocalOutputs()
+	{
+		std::lock_guard lk{ localOutputMtx_ };
+		LocalLogOutputs outputs;
+		if (auto pChannel = GetDefaultChannel()) {
+			if (const auto pFile = pChannel->GetComponent("drv:file");
+				pFile && pFile == pLocalFileDriver_.lock()) {
+				outputs.filePath = localFilePath_;
+			}
+			outputs.debuggerOutput = (bool)pChannel->GetComponent("drv:dbg");
+		}
+		return outputs;
 	}
 
 	std::shared_ptr<class DiagnosticDriver> GetDiagnostics()

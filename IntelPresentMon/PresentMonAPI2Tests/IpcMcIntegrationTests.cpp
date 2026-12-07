@@ -9,10 +9,12 @@
 #include "../CommonUtilities/test/MachineExpectations.h"
 
 #include "../PresentMonAPIWrapper/PresentMonAPIWrapper.h"
+#include "../PresentMonAPI2/Internal.h"
 #include "../Interprocess/source/SystemDeviceId.h"
 #include "../CommonUtilities/Meta.h"
 #include "../CommonUtilities/mc/FrameMetricsMemberMap.h"
 
+#include <cmath>
 #include <chrono>
 #include <format>
 #include <string>
@@ -319,6 +321,44 @@ namespace IpcMcIntegrationTests
             fixture_.Cleanup();
         }
 
+        TEST_METHOD(InternalBuildInfoEndpointsAreIndependent)
+        {
+            pmon::api2::ComponentBuildInfo middlewareInfo{};
+            Assert::IsTrue(pmGetMiddlewareBuildInfo_(&middlewareInfo) == PM_STATUS_SUCCESS);
+            Assert::AreEqual(pmon::api2::kComponentBuildInfoVersion, middlewareInfo.version);
+            Assert::IsTrue(middlewareInfo.productVersion[0] != '\0');
+            Assert::IsTrue(std::string{ middlewareInfo.productVersion } != "unknown");
+            Assert::IsTrue(middlewareInfo.buildId[0] != '\0');
+            Assert::IsTrue(middlewareInfo.buildTime[0] != '\0');
+            Assert::IsTrue(middlewareInfo.buildConfig[0] != '\0');
+            Assert::IsTrue(pmGetMiddlewareBuildInfo_(nullptr) == PM_STATUS_BAD_ARGUMENT);
+
+            auto olderCallerInfo = middlewareInfo;
+            olderCallerInfo.version = pmon::api2::kComponentBuildInfoVersion - 1;
+            Assert::IsTrue(pmGetMiddlewareBuildInfo_(&olderCallerInfo) ==
+                PM_STATUS_MIDDLEWARE_VERSION_HIGH);
+
+            pmapi::Session session{ fixture_.GetCommonArgs().ctrlPipe };
+            pmon::api2::ComponentBuildInfo serviceInfo{};
+            Assert::IsTrue(pmGetServiceBuildInfo_(session.GetHandle(), &serviceInfo) == PM_STATUS_SUCCESS);
+            Assert::AreEqual(pmon::api2::kComponentBuildInfoVersion, serviceInfo.version);
+            Assert::IsTrue(serviceInfo.productVersion[0] != '\0');
+            Assert::IsTrue(serviceInfo.buildId[0] != '\0');
+            Assert::IsTrue(serviceInfo.buildTime[0] != '\0');
+            Assert::IsTrue(serviceInfo.buildConfig[0] != '\0');
+            Assert::AreEqual(std::string{ middlewareInfo.buildId }, std::string{ serviceInfo.buildId });
+            Assert::IsTrue(pmGetServiceBuildInfo_(session.GetHandle(), nullptr) == PM_STATUS_BAD_ARGUMENT);
+
+            auto newerCallerInfo = serviceInfo;
+            newerCallerInfo.version = pmon::api2::kComponentBuildInfoVersion + 1;
+            Assert::IsTrue(pmGetServiceBuildInfo_(session.GetHandle(), &newerCallerInfo) ==
+                PM_STATUS_MIDDLEWARE_VERSION_LOW);
+
+            Assert::IsTrue(pmGetServiceBuildInfo_(nullptr, &serviceInfo) == PM_STATUS_SESSION_NOT_OPEN);
+            Assert::IsTrue(pmGetMiddlewareBuildInfo_(&middlewareInfo) == PM_STATUS_SUCCESS);
+            Assert::IsTrue(pmGetServiceBuildInfo_(session.GetHandle(), &serviceInfo) == PM_STATUS_SUCCESS);
+        }
+
         TEST_METHOD(UniversalFrameQueryConsumesPresenterFrames)
         {
             pmapi::Session session{ fixture_.GetCommonArgs().ctrlPipe };
@@ -335,9 +375,13 @@ namespace IpcMcIntegrationTests
             session.SetEtwFlushPeriod(8);
             std::this_thread::sleep_for(1ms);
             auto tracker = session.TrackProcess(presenter.GetId());
+            Assert::IsTrue(fixture_.service.has_value());
+            const auto segmentName = pmon::tests::RequireFrameSegmentName(
+                fixture_.service->QueryStatus().frameSegmentNames, presenter.GetId());
             pmon::tests::WaitForFirstFrame(
                 fixture_.GetCommonArgs().ctrlPipe,
                 presenter.GetId(),
+                segmentName,
                 "ipcmc-universal-frame-query");
 
             auto blobs = query.MakeBlobContainer(16);
@@ -376,9 +420,13 @@ namespace IpcMcIntegrationTests
             session.SetEtwFlushPeriod(8);
             std::this_thread::sleep_for(1ms);
             auto tracker = session.TrackProcess(presenter.GetId());
+            Assert::IsTrue(fixture_.service.has_value());
+            const auto segmentName = pmon::tests::RequireFrameSegmentName(
+                fixture_.service->QueryStatus().frameSegmentNames, presenter.GetId());
             pmon::tests::WaitForFirstFrame(
                 fixture_.GetCommonArgs().ctrlPipe,
                 presenter.GetId(),
+                segmentName,
                 "ipcmc-static-frame-query");
 
             auto blobs = query.MakeBlobContainer(16);
@@ -464,7 +512,7 @@ namespace IpcMcIntegrationTests
             measurements.AppendToSharedFile();
             const auto expectations = machine::ExpectationStore::Load();
             expectations.AssertMeasurements(measurements);
-            Assert::IsTrue(appName == "PresentBench.exe", L"Unexpected application name");
+            Assert::IsTrue(appName == "PresentBench2.exe", L"Unexpected application name");
         }
 
         TEST_METHOD(StaticQueryReturnsExpectedValues)
@@ -547,7 +595,7 @@ namespace IpcMcIntegrationTests
             measurements.AppendToSharedFile();
             const auto expectations = machine::ExpectationStore::Load();
             expectations.AssertMeasurements(measurements);
-            Assert::IsTrue(appName == "PresentBench.exe", L"Unexpected application name");
+            Assert::IsTrue(appName == "PresentBench2.exe", L"Unexpected application name");
         }
 
         TEST_METHOD(DynamicQueryWithoutTrackedProcessPollsNonFrameMetrics)
@@ -837,6 +885,99 @@ namespace IpcMcIntegrationTests
                 const auto metricView = intro->FindMetric(metricId);
                 Assert::IsTrue(metricView.GetType() == PM_METRIC_TYPE_DYNAMIC_FRAME);
             }
+        }
+
+        TEST_METHOD(SimulationMetricsAreDynamicWithSharedMarkerMapping)
+        {
+            pmapi::Session session{ fixture_.GetCommonArgs().ctrlPipe };
+            auto intro = session.GetIntrospectionRoot();
+            Assert::IsTrue((bool)intro);
+
+            const auto fpsView = intro->FindMetric(PM_METRIC_SIMULATION_FPS);
+            Assert::IsTrue(fpsView.GetType() == PM_METRIC_TYPE_DYNAMIC);
+            Assert::IsTrue(fpsView.GetUnit() == PM_UNIT_FPS);
+
+            const auto frameTimeView = intro->FindMetric(PM_METRIC_SIMULATION_FRAME_TIME);
+            Assert::IsTrue(frameTimeView.GetType() == PM_METRIC_TYPE_DYNAMIC);
+            Assert::IsTrue(frameTimeView.GetUnit() == PM_UNIT_MILLISECONDS);
+
+            constexpr auto fpsMemberPtr = util::metrics::FrameMetricMember<PM_METRIC_SIMULATION_FPS>::member;
+            constexpr auto frameTimeMemberPtr =
+                util::metrics::FrameMetricMember<PM_METRIC_SIMULATION_FRAME_TIME>::member;
+            using FpsMemberInfo = util::MemberPointerInfo<decltype(fpsMemberPtr)>;
+            using FrameTimeMemberInfo = util::MemberPointerInfo<decltype(frameTimeMemberPtr)>;
+            Assert::IsTrue(std::is_same_v<typename FpsMemberInfo::StructType, pmon::util::metrics::FrameMetrics>);
+            Assert::IsTrue(std::is_same_v<typename FrameTimeMemberInfo::StructType, pmon::util::metrics::FrameMetrics>);
+            Assert::IsTrue(fpsMemberPtr == &pmon::util::metrics::FrameMetrics::msBetweenSimStarts);
+            Assert::IsTrue(frameTimeMemberPtr == &pmon::util::metrics::FrameMetrics::msBetweenSimStarts);
+
+            const auto reciprocation = util::metrics::GetReciprocationFactor<PM_METRIC_SIMULATION_FPS>();
+            Assert::IsTrue(reciprocation.has_value());
+            Assert::AreEqual(1000., *reciprocation, 0.0);
+            Assert::IsFalse(
+                util::metrics::GetReciprocationFactor<PM_METRIC_SIMULATION_FRAME_TIME>().has_value());
+
+            std::vector<PM_QUERY_ELEMENT> elements{
+                PM_QUERY_ELEMENT{
+                    .metric = PM_METRIC_SIMULATION_FPS,
+                    .stat = PM_STAT_AVG,
+                    .deviceId = ipc::kUniversalDeviceId,
+                    .arrayIndex = 0,
+                    .dataOffset = 0,
+                    .dataSize = 0,
+                },
+                PM_QUERY_ELEMENT{
+                    .metric = PM_METRIC_SIMULATION_FRAME_TIME,
+                    .stat = PM_STAT_AVG,
+                    .deviceId = ipc::kUniversalDeviceId,
+                    .arrayIndex = 0,
+                    .dataOffset = 0,
+                    .dataSize = 0,
+                },
+            };
+            auto query = session.RegisterDynamicQuery(elements, 500.0, 0.0);
+
+            auto presenter = fixture_.LaunchPresenter();
+            session.SetEtwFlushPeriod(8);
+            std::this_thread::sleep_for(1ms);
+            auto tracker = session.TrackProcess(presenter.GetId());
+            Assert::IsTrue(fixture_.service.has_value());
+            const auto segmentName = pmon::tests::RequireFrameSegmentName(
+                fixture_.service->QueryStatus().frameSegmentNames, presenter.GetId());
+            pmon::tests::WaitForFirstFrame(
+                fixture_.GetCommonArgs().ctrlPipe,
+                presenter.GetId(),
+                segmentName,
+                "ipcmc-simulation-metrics",
+                pmon::tests::DefaultFirstFrameWaitLimit,
+                10);
+
+            auto blobs = query.MakeBlobContainer(4);
+            bool gotSimulationMetrics = false;
+            double simulationFps = 0.0;
+            double simulationFrameTime = 0.0;
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!gotSimulationMetrics && std::chrono::steady_clock::now() < deadline) {
+                query.Poll(tracker, blobs);
+                if (blobs.GetNumBlobsPopulated() > 0) {
+                    simulationFps = *reinterpret_cast<const double*>(
+                        blobs[0] + (size_t)elements[0].dataOffset);
+                    simulationFrameTime = *reinterpret_cast<const double*>(
+                        blobs[0] + (size_t)elements[1].dataOffset);
+                    Logger::WriteMessage(std::format(
+                        "PB2 simulation FPS avg={:.3f}, frame time avg={:.3f} ms\n",
+                        simulationFps, simulationFrameTime).c_str());
+                    gotSimulationMetrics =
+                        std::isfinite(simulationFps) && simulationFps > 0.0 &&
+                        std::isfinite(simulationFrameTime) && simulationFrameTime > 0.0;
+                }
+                if (!gotSimulationMetrics) {
+                    std::this_thread::sleep_for(25ms);
+                }
+            }
+            Assert::IsTrue(gotSimulationMetrics,
+                L"Expected positive simulation metrics from PresentBench2 simulation-start markers");
+            Assert::AreEqual(1000., simulationFps * simulationFrameTime, 0.01);
         }
     };
 

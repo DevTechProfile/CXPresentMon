@@ -83,20 +83,37 @@ PM_STATUS MockPresentMonSession::UpdateTracking(const std::unordered_set<uint32_
         if (evtStreamingStarted_) {
             evtStreamingStarted_.Reset();
         }
-        StopTraceSession();
+        RequestStopTraceSession();
     }
 
     return PM_STATUS::PM_STATUS_SUCCESS;
 }
 
 bool MockPresentMonSession::CheckTraceSessions(bool forceTerminate) {
-    if (session_active_.load(std::memory_order_acquire) && stop_playback_requested_ == true) {
-        StopTraceSession();
+    bool stopPlayback = false;
+    bool sessionActive = false;
+    {
+        // Synchronize with session startup so a stop requested during startup is
+        // applied to that session, while a request made before startup is consumed.
+        std::lock_guard lock(session_mutex_);
+        stopPlayback = stop_playback_requested_.exchange(false);
+        sessionActive = session_active_.load(std::memory_order_acquire);
+    }
+    if (stopPlayback && sessionActive) {
+        RequestStopTraceSession();
+    }
+
+    if (stop_trace_join_pending_.load(std::memory_order_acquire)) {
+        FinalizeStopTraceSession();
+        if (forceTerminate) {
+            ClearTrackedProcesses();
+        }
         return true;
     }
 
     if (forceTerminate) {
-        StopTraceSession();
+        RequestStopTraceSession();
+        FinalizeStopTraceSession();
         ClearTrackedProcesses();
         return true;
     }
@@ -119,6 +136,7 @@ void MockPresentMonSession::StartPlayback()
 void MockPresentMonSession::StopPlayback()
 {
     stop_playback_requested_ = true;
+    evtCheckTraceSessions_.Set();
 }
 
 PM_STATUS MockPresentMonSession::StartTraceSession(uint32_t processId, const std::string& etlPath,
@@ -130,6 +148,7 @@ PM_STATUS MockPresentMonSession::StartTraceSession(uint32_t processId, const std
     bool isPlaybackResetOldest) {
 
     std::lock_guard<std::mutex> lock(session_mutex_);
+    stop_playback_requested_ = false;
 
     if (pm_consumer_) {
         pmlog_error("pmconsumer already created when start trace session called");
@@ -193,6 +212,11 @@ PM_STATUS MockPresentMonSession::StartTraceSession(uint32_t processId, const std
         }
     }
 
+    // Set deferral time limit to 2 seconds
+    if (pm_consumer_->mDeferralTimeLimit == 0) {
+        pm_consumer_->mDeferralTimeLimit = trace_session_.mTimestampFrequency.QuadPart * 2;
+    }
+
     // Set the process id for this etl session
     etlProcessId_ = processId;
 
@@ -205,31 +229,40 @@ PM_STATUS MockPresentMonSession::StartTraceSession(uint32_t processId, const std
     return PM_STATUS::PM_STATUS_SUCCESS;
 }
 
-void MockPresentMonSession::StopTraceSession() {
-    // PHASE 1: Signal shutdown and wait for threads to observe it
-    // also enforce only_once semantics with atomic flag
-    if (session_active_.exchange(false, std::memory_order_acq_rel)) {
-
-        // Stop the trace session.
-        trace_session_.Stop();
-
-        // Wait for the consumer and output threads to end (which are using the
-        // consumers).
-        WaitForConsumerThreadToExit();
-        StopOutputThread();
-
-        // PHASE 2: Safe cleanup after threads have finished
-        std::lock_guard<std::mutex> lock(session_mutex_);
-
-        if (evtStreamingStarted_) {
-            evtStreamingStarted_.Reset();
-        }
-
-        if (pm_consumer_) {
-            pm_consumer_.reset();
-        }
-        started_processes_.clear();
+void MockPresentMonSession::RequestStopTraceSession() {
+    if (!session_active_.exchange(false, std::memory_order_acq_rel)) {
+        return;
     }
+
+    quit_output_thread_.store(true, std::memory_order_release);
+
+    if (pBroadcaster) {
+        pBroadcaster->ReleaseAllBackpressure();
+    }
+
+    trace_session_.Stop();
+    stop_trace_join_pending_.store(true, std::memory_order_release);
+    evtCheckTraceSessions_.Set();
+}
+
+void MockPresentMonSession::FinalizeStopTraceSession() {
+    if (!stop_trace_join_pending_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    WaitForConsumerThreadToExit();
+    StopOutputThread();
+
+    std::lock_guard<std::mutex> lock(session_mutex_);
+
+    if (evtStreamingStarted_) {
+        evtStreamingStarted_.Reset();
+    }
+
+    if (pm_consumer_) {
+        pm_consumer_.reset();
+    }
+    started_processes_.clear();
 }
 
 void MockPresentMonSession::StartConsumerThread(TRACEHANDLE traceHandle) {
@@ -267,7 +300,7 @@ void MockPresentMonSession::AddPresents(
         }
     }
 
-    for (auto n = presentEvents.size(); i < n; ++i) {
+    for (auto n = presentEvents.size(); i < n && !quit_output_thread_.load(); ++i) {
         auto presentEvent = presentEvents[i];
         assert(presentEvent->IsCompleted);
 

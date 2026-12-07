@@ -60,11 +60,22 @@ PM_STATUS(*pFunc_pmDiagnosticUnblockWaitingThread_)() = nullptr;
 _CrtMemState(*pFunc_pmCreateHeapCheckpoint__)() = nullptr;
 LoggingSingletons(*pFunc_pmLinkLogging__)(std::shared_ptr<pmon::util::log::IChannel>,
 	std::function<pmon::util::log::IdentificationTable&()>) = nullptr;
+LoggingSingletons(*pFunc_pmLinkLoggingPtrs__)(pmon::util::log::IChannel*,
+	pmon::util::log::IdentificationTable*, PmLogEntryForwardFn, PmIdAddThreadFn, PmIdAddProcessFn) = nullptr;
 void(*pFunc_pmUnlinkLogging__)() = nullptr;
 void(*pFunc_pmFlushEntryPoint__)() = nullptr;
 void(*pFunc_pmSetupODSLogging__)(PM_DIAGNOSTIC_LEVEL, PM_DIAGNOSTIC_LEVEL, bool) = nullptr;
 PM_STATUS(*pFunc_pmSetupFileLogging__)(const char*, PM_DIAGNOSTIC_LEVEL,
 	PM_DIAGNOSTIC_LEVEL, bool) = nullptr;
+PM_STATUS(*pFunc_pmSetMiddlewareLogPolicy__)(const pmon::api2::MiddlewareLogPolicy*) = nullptr;
+PM_STATUS(*pFunc_pmGetMiddlewareLogPolicy__)(pmon::api2::MiddlewareLogPolicy*) = nullptr;
+PM_STATUS(*pFunc_pmSetMiddlewareLogOutput__)(const pmon::api2::MiddlewareLogOutput*) = nullptr;
+PM_STATUS(*pFunc_pmGetMiddlewareLogOutput__)(pmon::api2::MiddlewareLogOutputState*) = nullptr;
+PM_STATUS(*pFunc_pmSetMiddlewareLogFilter__)(const pmon::api2::MiddlewareLogFilter*) = nullptr;
+PM_STATUS(*pFunc_pmFlushMiddlewareLog__)(uint32_t) = nullptr;
+PM_STATUS(*pFunc_pmGetServiceBuildInfo__)(
+	PM_SESSION_HANDLE, pmon::api2::ComponentBuildInfo*) = nullptr;
+PM_STATUS(*pFunc_pmGetMiddlewareBuildInfo__)(pmon::api2::ComponentBuildInfo*) = nullptr;
 PM_STATUS(*pFunc_pmStopPlayback__)(PM_SESSION_HANDLE) = nullptr;
 
 
@@ -141,6 +152,7 @@ PRESENTMON_API2_EXPORT PM_STATUS LoadLibrary_(bool versionOnly = false)
 			}
 		}
 #define RESOLVE(f) pFunc_##f##_ = reinterpret_cast<decltype(pFunc_##f##_)>(GetProcAddress_(hMod_, #f))
+#define RESOLVE_OPTIONAL(f) pFunc_##f##_ = reinterpret_cast<decltype(pFunc_##f##_)>(GetProcAddress(hMod_, #f))
 #define RESOLVE_CPP_OPTIONAL(f) pFunc_##f##_ = GetCppProcAddress_<decltype(pFunc_##f##_)>(hMod_, #f, false)
 		// resolve version endpoint first as it is needed here
 		RESOLVE(pmGetApiVersion);
@@ -198,10 +210,19 @@ PRESENTMON_API2_EXPORT PM_STATUS LoadLibrary_(bool versionOnly = false)
 		// internal (optional: older middleware may omit refactored hooks)
 		RESOLVE_CPP_OPTIONAL(pmCreateHeapCheckpoint_);
 		RESOLVE_CPP_OPTIONAL(pmLinkLogging_);
+		RESOLVE_CPP_OPTIONAL(pmLinkLoggingPtrs_);
 		RESOLVE_CPP_OPTIONAL(pmUnlinkLogging_);
 		RESOLVE_CPP_OPTIONAL(pmFlushEntryPoint_);
 		RESOLVE_CPP_OPTIONAL(pmSetupODSLogging_);
 		RESOLVE_CPP_OPTIONAL(pmSetupFileLogging_);
+		RESOLVE_OPTIONAL(pmSetMiddlewareLogPolicy_);
+		RESOLVE_OPTIONAL(pmGetMiddlewareLogPolicy_);
+		RESOLVE_OPTIONAL(pmSetMiddlewareLogOutput_);
+		RESOLVE_OPTIONAL(pmGetMiddlewareLogOutput_);
+		RESOLVE_OPTIONAL(pmSetMiddlewareLogFilter_);
+		RESOLVE_OPTIONAL(pmFlushMiddlewareLog_);
+		RESOLVE_CPP_OPTIONAL(pmGetServiceBuildInfo_);
+		RESOLVE_CPP_OPTIONAL(pmGetMiddlewareBuildInfo_);
 		RESOLVE_CPP_OPTIONAL(pmStopPlayback_);
 		// if we make it here then we have succeeded
 		middlewareLoadResult_ = PM_STATUS_SUCCESS;
@@ -359,10 +380,30 @@ PRESENTMON_API2_EXPORT LoggingSingletons pmLinkLogging_(std::shared_ptr<pmon::ut
 			throw LoaderExcept_(status);
 		}
 	}
+	if (pFunc_pmLinkLoggingPtrs__) {
+		pmon::util::log::IChannel* pChan = pChannel.get();
+		pmon::util::log::IdentificationTable* pExeTable = getIdTable ? &getIdTable() : nullptr;
+		return pFunc_pmLinkLoggingPtrs__(pChan, pExeTable, nullptr, nullptr, nullptr);
+	}
 	if (!pFunc_pmLinkLogging__) {
 		return {};
 	}
 	return pFunc_pmLinkLogging__(pChannel, std::move(getIdTable));
+}
+PRESENTMON_API2_EXPORT LoggingSingletons pmLinkLoggingPtrs_(pmon::util::log::IChannel* pChannel,
+	pmon::util::log::IdentificationTable* pExeTable, PmLogEntryForwardFn forwardLogEntryFn,
+	PmIdAddThreadFn forwardAddThreadFn, PmIdAddProcessFn forwardAddProcessFn) noexcept
+{
+	if (!middlewareLoadedSuccessfully_) {
+		if (auto status = LoadLibrary_(); status != PM_STATUS_SUCCESS) {
+			return {};
+		}
+	}
+	if (!pFunc_pmLinkLoggingPtrs__) {
+		return {};
+	}
+	return pFunc_pmLinkLoggingPtrs__(pChannel, pExeTable, forwardLogEntryFn, forwardAddThreadFn,
+		forwardAddProcessFn);
 }
 PRESENTMON_API2_EXPORT void pmUnlinkLogging_() noexcept
 {
@@ -457,6 +498,85 @@ PRESENTMON_API2_EXPORT PM_STATUS pmSetupFileLogging_(const char* file, PM_DIAGNO
 		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
 	}
 	return pFunc_pmSetupFileLogging__(file, logLevel, stackTraceLevel, exceptionTrace);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmSetMiddlewareLogPolicy_(
+	const pmon::api2::MiddlewareLogPolicy* pPolicy) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmSetMiddlewareLogPolicy__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmSetMiddlewareLogPolicy__(pPolicy);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmGetMiddlewareLogPolicy_(
+	pmon::api2::MiddlewareLogPolicy* pPolicy) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmGetMiddlewareLogPolicy__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmGetMiddlewareLogPolicy__(pPolicy);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmSetMiddlewareLogOutput_(
+	const pmon::api2::MiddlewareLogOutput* pOutput) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmSetMiddlewareLogOutput__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmSetMiddlewareLogOutput__(pOutput);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmGetMiddlewareLogOutput_(
+	pmon::api2::MiddlewareLogOutputState* pOutput) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmGetMiddlewareLogOutput__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmGetMiddlewareLogOutput__(pOutput);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmSetMiddlewareLogFilter_(
+	const pmon::api2::MiddlewareLogFilter* pFilter) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmSetMiddlewareLogFilter__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmSetMiddlewareLogFilter__(pFilter);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmFlushMiddlewareLog_(uint32_t timeoutMs) noexcept
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmFlushMiddlewareLog__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmFlushMiddlewareLog__(timeoutMs);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmGetServiceBuildInfo_(
+	PM_SESSION_HANDLE handle, pmon::api2::ComponentBuildInfo* pInfo)
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmGetServiceBuildInfo__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmGetServiceBuildInfo__(handle, pInfo);
+}
+
+PRESENTMON_API2_EXPORT PM_STATUS pmGetMiddlewareBuildInfo_(
+	pmon::api2::ComponentBuildInfo* pInfo)
+{
+	LoadEndpointsIfEmpty_();
+	if (!pFunc_pmGetMiddlewareBuildInfo__) {
+		return PM_STATUS_MIDDLEWARE_MISSING_ENDPOINT;
+	}
+	return pFunc_pmGetMiddlewareBuildInfo__(pInfo);
 }
 
 PRESENTMON_API2_EXPORT PM_STATUS pmStopPlayback_(PM_SESSION_HANDLE hSession)

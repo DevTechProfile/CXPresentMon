@@ -252,7 +252,7 @@ bool ParseValue(wchar_t** argv, int argc, int* i, UINT* value)
 // Print command line usage help.
 void PrintUsage()
 {
-    fwprintf(stderr, L"PresentMon %hs (CapFrameX build, based on Intel PresentMon 2.6.0)\n", PRESENT_MON_VERSION);
+    fwprintf(stderr, L"PresentMon %hs (CapFrameX build, based on Intel PresentMon main 2026-12-04, includes 2.6.1)\n", PRESENT_MON_VERSION);
 
     // Note: this array is parsed to generate README-ConsoleApplication.md, so do not deviate much
     // from this formatting.  Test any changes by running Tools\generate\readme\generate.cmd

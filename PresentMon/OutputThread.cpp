@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2017-2024 Intel Corporation
+// Copyright (C) 2017-2024 Intel Corporation
 // Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved
 // SPDX-License-Identifier: MIT
 
@@ -181,7 +181,9 @@ static void ProcessProcessEvent(
         if (info->mIsTargetProcess) {
             gTargetProcessCount += 1;
         }
-    } else {
+    } else if (!processEvent.IsEndRundown) {
+        // An end-of-trace rundown lists processes that were still running, so it is not an exit.
+        // Presents logged after the kernel session stopped still belong to the process.
         auto ii = gProcesses.find(processEvent.ProcessId);
         if (ii != gProcesses.end()) {
             HandleTerminatedProcess(&ii->second);
@@ -353,16 +355,11 @@ static bool GetPresentProcessInfo(
         return true;
     }
 
-    auto chain = &processInfo->mSwapChain[presentEvent->SwapChainAddress];
-    if (!chain->mUnifiedSwapChain.swapChain.lastPresent.has_value()) {
-        using namespace pmon::util::metrics;
-        chain->mUnifiedSwapChain.SeedFromFirstPresent(FrameData::CopyFrameData(presentEvent));
-        return true;
-    }
-
     *outProcessInfo = processInfo;
+    auto chain = &processInfo->mSwapChain[presentEvent->SwapChainAddress];
     *outChain       = chain;
-    *outPresentTime = chain->mUnifiedSwapChain.GetLastPresentQpc();
+    *outPresentTime = chain->mUnifiedSwapChain.GetLastPresentQpcOr(
+        presentEvent->PresentStartTime);
     return false;
 }
 
@@ -491,65 +488,61 @@ static void ProcessEvents(
             continue;
         }
 
-        auto ready = chain->mUnifiedSwapChain.Enqueue(pmon::util::metrics::FrameData::CopyFrameData(presentEvent),
-            args.mUseV1Metrics ? pmon::util::metrics::MetricsVersion::V1 : pmon::util::metrics::MetricsVersion::V2);
-
         // Do we need to emit metrics for this present?
         const bool emit = (isRecording || computeAvg);
 
-        for (auto& it : ready) {
-            // Build FrameData copies for the unified calculator state-advance (and V2 metrics).
-            using namespace pmon::util::metrics;
+        using namespace pmon::util::metrics;
 
-            FrameData& frame = (it.presentPtr != nullptr) ? *it.presentPtr : it.present;
-            FrameData* nextPtr = it.nextDisplayedPtr;
+        const bool seedPresentOnly = !chain->mUnifiedSwapChain.swapChain.lastPresent.has_value();
 
-            if (args.mUseV1Metrics) {
-                // V1: compute immediately (no look-ahead) and emit legacy V1 CSV.
-                auto computed = ComputeMetricsForPresent(qpc, frame, nullptr, chain->mUnifiedSwapChain.swapChain, MetricsVersion::V1);
+        if (args.mUseV1Metrics) {
+            FrameData frame = FrameData::CopyFrameData(presentEvent);
+            UnifiedSwapChain::SanitizeDisplayedRepeatedPresents(frame);
+            auto computed = ComputeMetricsForPresent(qpc, frame, chain->mUnifiedSwapChain.swapChain);
 
-                if (emit) {
-                    for (auto const& cm : computed) {
-                        auto const m1 = ToFrameMetrics1(cm.metrics);
+            if (emit && !seedPresentOnly) {
+                for (auto const& cm : computed) {
+                    auto const m1 = ToFrameMetrics1(cm.metrics);
 
-                        if (isRecording) {
-                            UpdateCsv(pmSession, processInfo, frame, m1);
-                        }
+                    if (isRecording) {
+                        UpdateCsv(pmSession, processInfo, frame, m1);
+                    }
 
-                        if (computeAvg) {
-                            UpdateAverage(&chain->mUnifiedSwapChain.avgCPUDuration, m1.msBetweenPresents);
-                            UpdateAverage(&chain->mUnifiedSwapChain.avgGPUDuration, m1.msGPUDuration);
+                    if (computeAvg) {
+                        UpdateAverage(&chain->mUnifiedSwapChain.avgCPUDuration, m1.msBetweenPresents);
+                        UpdateAverage(&chain->mUnifiedSwapChain.avgGPUDuration, m1.msGPUDuration);
 
-                            if (m1.msUntilDisplayed > 0) {
-                                UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayLatency, m1.msUntilDisplayed);
-                                if (m1.msBetweenDisplayChange > 0) {
-                                    UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayedTime, m1.msBetweenDisplayChange);
-                                }
+                        if (m1.msUntilDisplayed > 0) {
+                            UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayLatency, m1.msUntilDisplayed);
+                            if (m1.msBetweenDisplayChange > 0) {
+                                UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayedTime, m1.msBetweenDisplayChange);
                             }
                         }
                     }
                 }
             }
-            else {
-                // V2 unified metrics: compute + advance together
-                auto computed = ComputeMetricsForPresent(qpc, frame, nextPtr, chain->mUnifiedSwapChain.swapChain, MetricsVersion::V2);
+        }
+        else {
+            auto processed = chain->mUnifiedSwapChain.ProcessPresent(
+                qpc,
+                FrameData::CopyFrameData(presentEvent));
+
+            for (auto const& row : processed) {
+                auto const& frame = row.present;
+                auto const& m = row.computed.metrics;
 
                 if (emit) {
-                    for (auto const& cm : computed) {
-                        auto const& m = cm.metrics;
+                    if (isRecording) {
+                        UpdateCsv(pmSession, processInfo, frame, m);
+                    }
 
-                        if (isRecording) {
-                            UpdateCsv(pmSession, processInfo, frame, m);
-                        }
-
-                        if (computeAvg) {
-                            UpdateAverage(&chain->mUnifiedSwapChain.avgCPUDuration, m.msCPUBusy + m.msCPUWait);
-                            if (m.msUntilDisplayed > 0) {
-                                UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayLatency, m.msDisplayLatency);
-                                UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayedTime, m.msDisplayedTime);
-                                UpdateAverage(&chain->mUnifiedSwapChain.avgMsUntilDisplayed, m.msUntilDisplayed);
-                                UpdateAverage(&chain->mUnifiedSwapChain.avgMsBetweenDisplayChange, m.msBetweenDisplayChange);
-                            }
+                    if (computeAvg) {
+                        UpdateAverage(&chain->mUnifiedSwapChain.avgCPUDuration, m.msCPUBusy + m.msCPUWait);
+                        if (m.msUntilDisplayed > 0) {
+                            UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayLatency, m.msDisplayLatency);
+                            UpdateAverage(&chain->mUnifiedSwapChain.avgDisplayedTime, m.msDisplayedTime);
+                            UpdateAverage(&chain->mUnifiedSwapChain.avgMsUntilDisplayed, m.msUntilDisplayed);
+                            UpdateAverage(&chain->mUnifiedSwapChain.avgMsBetweenDisplayChange, m.msBetweenDisplayChange);
                         }
                     }
                 }
@@ -592,11 +585,11 @@ static void WriteOutputDiagnostics(
     }
 
     size_t swapChains = 0;
-    size_t blockedTotal = 0;
-    size_t blockedMax = 0;
-    uint32_t blockedMaxPid = 0;
-    uint64_t blockedMaxSwapChain = 0;
-    size_t waitingDisplayed = 0;
+    size_t pendingTotal = 0;
+    size_t pendingMax = 0;
+    uint32_t pendingMaxPid = 0;
+    uint64_t pendingMaxSwapChain = 0;
+    size_t swapChainsWithPending = 0;
     size_t targetProcesses = 0;
     size_t openHandles = 0;
     for (auto const& pr : gProcesses) {
@@ -608,15 +601,15 @@ static void WriteOutputDiagnostics(
         }
         for (auto const& sc : pr.second.mSwapChain) {
             swapChains += 1;
-            auto blocked = sc.second.mUnifiedSwapChain.GetBlockedCount();
-            blockedTotal += blocked;
-            if (blocked > blockedMax) {
-                blockedMax = blocked;
-                blockedMaxPid = pr.first;
-                blockedMaxSwapChain = sc.first;
+            auto pending = sc.second.mUnifiedSwapChain.GetPendingDisplayRowCount();
+            pendingTotal += pending;
+            if (pending > pendingMax) {
+                pendingMax = pending;
+                pendingMaxPid = pr.first;
+                pendingMaxSwapChain = sc.first;
             }
-            if (sc.second.mUnifiedSwapChain.HasWaitingDisplayed()) {
-                waitingDisplayed += 1;
+            if (pending > 0) {
+                swapChainsWithPending += 1;
             }
         }
     }
@@ -624,12 +617,12 @@ static void WriteOutputDiagnostics(
     {
         std::lock_guard<std::mutex> lock(pmdiag::LogMutex());
         pmdiag::Printf(
-            "  output: dequeued=%llu (%.0f/s) busy=%.1f%% processes=%zu (target=%zu handles=%zu) swapChains=%zu waitingDisplayed=%zu\n"
-            "          blocked(total=%zu max=%zu pid=%u sc=0x%llx) processEvents=%zu toggles=%zu\n",
+            "  output: dequeued=%llu (%.0f/s) busy=%.1f%% processes=%zu (target=%zu handles=%zu) swapChains=%zu withPendingRows=%zu\n"
+            "          pendingRows(total=%zu max=%zu pid=%u sc=0x%llx) processEvents=%zu toggles=%zu\n",
             (unsigned long long) *dequeuedPresents, *dequeuedPresents * 1000.0 / windowMs,
             100.0 * pmdiag::QpcToMs(*processingQpc) / windowMs,
-            gProcesses.size(), targetProcesses, openHandles, swapChains, waitingDisplayed,
-            blockedTotal, blockedMax, blockedMaxPid, (unsigned long long) blockedMaxSwapChain,
+            gProcesses.size(), targetProcesses, openHandles, swapChains, swapChainsWithPending,
+            pendingTotal, pendingMax, pendingMaxPid, (unsigned long long) pendingMaxSwapChain,
             processEventCount, toggleCount);
         pmdiag::Flush();
     }

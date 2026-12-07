@@ -226,6 +226,9 @@ bool PresentMonCsv::Open(char const* file, int line, std::wstring const& path)
         if (!track_input)     params_.emplace_back(L"--no_track_input");
         if (track_frame_type) params_.emplace_back(L"--track_frame_type");
         if (track_app_timing) params_.emplace_back(L"--track_app_timing");
+        // V2 has no PC latency column, but PC latency events still drive the animation
+        // source, and create_gold_csvs.cmd always generates with this flag.
+        params_.emplace_back(L"--track_pc_latency");
     }
     else {
         CheckAll(headerColumnIndex_, &columnsOK, { Header_Application,
@@ -265,9 +268,15 @@ bool PresentMonCsv::Open(char const* file, int line, std::wstring const& path)
         auto track_app_timing = CheckAllIfAny(headerColumnIndex_, &columnsOK, { Header_MsInstrumentedLatency});
         auto track_pc_latency = CheckAllIfAny(headerColumnIndex_, &columnsOK, { Header_MsPCLatency });
 
+        // TimeInMs is written both without a time option and with --qpc_time_ms; only the CPU start
+        // column tells them apart.
         switch (time) {
         case 1: params_.emplace_back(L"--qpc_time");    break;
-        case 2: params_.emplace_back(L"--qpc_time_ms"); break;
+        case 2:
+            if (headerColumnIndex_[Header_CPUStartQPCTimeInMs] != SIZE_MAX) {
+                params_.emplace_back(L"--qpc_time_ms");
+            }
+            break;
         case 3: params_.emplace_back(L"--date_time");   break;
         }
         if (!track_display)   params_.emplace_back(L"--no_track_display");

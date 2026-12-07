@@ -1,7 +1,7 @@
 #pragma once
 #include <CommonUtilities/cli/CliFramework.h>
 #include <CommonUtilities/log/Level.h>
-#include <PresentMonService/GlobalIdentifiers.h>
+#include <CommonUtilities/log/Verbose.h>
 #include <format>
 #include <map>
 
@@ -55,8 +55,6 @@ namespace p2c::cli
 		Option<std::string> logDenyList{ this, "--log-deny-list", "", "Path to log deny list (with trace overrides)", CLI::ExistingFile };
 		Option<std::string> logAllowList{ this, "--log-allow-list", "", "Path to log allow list (with trace overrides)", CLI::ExistingFile };
 		Option<std::string> logFolder{ this, "--log-folder", "", "Path to directory in which to store log files", CLI::ExistingDirectory };
-		Option<std::string> logSvcPipe{ this, "--log-svc-pipe", ::pmon::gid::defaultLogPipeBaseName, "Base name of pipe to use when connecting to service IPC log" };
-		Flag logSvcPipeEnable{ this, "--log-svc-pipe-enable", "Enable pipe connection to service IPC log stream" };
 		Flag logMiddlewareCopy{ this, "--log-middleware-copy", "Copy log entries from middleware channel to this client" };
 		Flag logSynchronous{ this, "--log-synchronous", "Enable synchronous logging (submit waits for processing and flush)" };
 		Option<std::vector<log::V>> logVerboseModules{ this, "--log-verbose-modules", {}, "Verbose logging modules to enable", logVmodTf_ };
@@ -73,8 +71,15 @@ namespace p2c::cli
 
 	Subcommand subcCapture{ this, "capture", "Perform headless capture of frame event data to .csv" }; public:
 	private: Group gcaps_{ this, "Standard", "Standard options for the capture subcommand" }; public:
+		static constexpr double waitForTargetIndefinitely = -1.;
 		Option<uint32_t> capTargetPid{ this, "--target-pid", {}, "PID of the process to track" };
 		Option<std::string> capTargetName{ this, "--target-name", {}, "Main module name of the process to track" };
+		Option<double> capWaitForTarget{ this, "--wait-for-target", waitForTargetIndefinitely,
+			"Wait for --target-name to appear; optional timeout in seconds (omit value to wait indefinitely)",
+			[](CLI::Option* pOption) {
+				pOption->type_size(0, 1);
+				pOption->default_str("-1");
+			} };
 		Option<double> capDuration{ this, "--duration", 10., "How long to capture for in seconds" };
 		Option<uint32_t> capTelemetryPeriod{ this, "--telemetry-period", 100, "Time between GPU/CPU telemetry samples in ms" };
 		Option<uint32_t> capDefaultAdapterId{ this, "--default-adapter", {}, "Default GPU adapter id used when no device id is specified in --metrics" };
@@ -110,6 +115,7 @@ namespace p2c::cli
 		MutualExclusion exclCapTgt_{ capTargetPid, capTargetName };
 		MutualExclusion exclListFilter_{ listFilterFrame, listFilterDynamic };
 		MutualExclusion exclLogList_{ logDenyList, logAllowList };
+		Dependency inclCapWait_{ capWaitForTarget, capTargetName };
 		Dependency inclSvcSes_{ etwSessionName, svcAsChild };
 		Dependency inclSvcOpt_{ svcOptions, svcAsChild };
 		Dependency inclSvcFlg_{ svcFlags, svcAsChild };

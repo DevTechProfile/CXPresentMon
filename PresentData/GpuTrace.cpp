@@ -132,8 +132,9 @@ void GpuTrace::RegisterContext(uint64_t hContext, uint64_t hDevice, uint32_t nod
     auto pDxgAdapter = deviceIter->second;
     auto node = &mNodes[pDxgAdapter].emplace(nodeOrdinal, Node{}).first->second;
 
-    // Sometimes there are duplicate start events, make sure that they say the same thing
-    DebugAssert(mContexts.find(hContext) == mContexts.end() || mContexts.find(hContext)->second.mNode == node);
+    // Duplicate starts should agree, but a handle can be reused after a missed HwQueue stop.
+    auto contextIter = mContexts.find(hContext);
+    DebugAssert(contextIter == mContexts.end() || contextIter->second.mIsHwQueue || contextIter->second.mNode == node);
 
     auto context = &mContexts.emplace(hContext, Context()).first->second;
 
@@ -171,7 +172,8 @@ void GpuTrace::RegisterContext(uint64_t hContext, uint64_t hDevice, uint32_t nod
 void GpuTrace::RegisterHwQueueContext(uint64_t hContext, uint64_t parentDxgHwQueue, uint64_t timestamp)
 {
     DebugAssert(mContexts.find(hContext)         != mContexts.end());
-    DebugAssert(mContexts.find(parentDxgHwQueue) == mContexts.end());
+    auto hwQueueIter = mContexts.find(parentDxgHwQueue);
+    DebugAssert(hwQueueIter == mContexts.end() || hwQueueIter->second.mIsHwQueue);
 
     // Look up the context C, which we're calling the parent context.  We
     // should already have seen a Context_Start event.

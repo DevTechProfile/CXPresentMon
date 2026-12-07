@@ -15,10 +15,10 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="Logging.cpp">
+    <ClCompile Include="EtlTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
-    <ClCompile Include="EtlTests.cpp">
+    <ClCompile Include="MiddlewareLogConfigTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="MockTelemetryTests.cpp">
@@ -27,10 +27,40 @@
     <ClCompile Include="RealtimeMetricTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="TransportDemuxTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TransportLifecycleTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TransportPairedTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TransportSessionTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TransportTestKit.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="TransportWriteDeadlineTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="PacedPollingTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="MultiClientTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="PipeAcceptReliabilityTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="PipeSecurityRegressionTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="PipePairTests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ActionRunnerTests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="EtlLoggerTests.cpp">
@@ -76,6 +106,9 @@
     <ClInclude Include="FirstFrameWait.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ThreadInspection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="TestCommands.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -89,6 +122,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="TestProcess.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="RawPipeClient.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="TransportTestKit.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Logging.h">

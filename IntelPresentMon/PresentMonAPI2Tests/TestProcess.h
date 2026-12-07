@@ -6,8 +6,10 @@
 #include "JobManager.h"
 #include "Logging.h"
 #include "TestCommands.h"
+#include "RawPipeClient.h"
 #include "../CommonUtilities/file/FileUtils.h"
 #include "../CommonUtilities/pipe/Pipe.h"
+#include "../PresentMonService/GlobalIdentifiers.h"
 #include <boost/process.hpp>
 #include <cereal/archives/json.hpp>
 #include <cctype>
@@ -17,6 +19,9 @@
 #include <sstream>
 #include <filesystem>
 #include <chrono>
+#include <thread>
+#include <vector>
+#include <string_view>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 namespace as = boost::asio;
@@ -26,6 +31,11 @@ namespace fs = std::filesystem;
 using namespace std::literals;
 using namespace pmon;
 
+// Names used by child PresentMonService.exe instances under test.
+// NEVER reuse production shared-service defaults (pipe, shm prefix, or ETW session
+// name). Colliding with the installed PresentMonSharedService ETW session
+// (default "PMService") stops that live session and leaves the installed service
+// with a stale logger handle.
 struct CommonProcessArgs
 {
 	std::string ctrlPipe;
@@ -35,7 +45,75 @@ struct CommonProcessArgs
 	std::string logFolder;
 	std::string sampleClientMode;
 	bool suppressService = false;
+	// When false, kernel UI tests load about:blank. Set true to launch the app UI
+	// so in-window error modals can be observed.
+	bool launchAppUi = false;
+	// Optional override. When empty, ServiceProcess derives "{shmNamePrefix}_etw".
+	std::string etwSessionName;
 };
+
+inline bool EqualsIgnoreCaseAscii_(std::string_view a, std::string_view b)
+{
+	if (a.size() != b.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < a.size(); ++i) {
+		if (std::tolower((unsigned char)a[i]) != std::tolower((unsigned char)b[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+inline std::string NormalizeControlPipeBaseName_(std::string name)
+{
+	constexpr std::string_view prefixes[] = {
+		R"(\\.\pipe\)",
+		R"(//./pipe/)",
+		R"(\\.\PIPE\)",
+		R"(//./PIPE/)",
+	};
+	for (auto prefix : prefixes) {
+		if (name.size() >= prefix.size()
+			&& EqualsIgnoreCaseAscii_(name.substr(0, prefix.size()), prefix)) {
+			name.erase(0, prefix.size());
+			break;
+		}
+	}
+	return name;
+}
+
+inline std::string ResolveTestEtwSessionName_(const CommonProcessArgs& common)
+{
+	if (!common.etwSessionName.empty()) {
+		return common.etwSessionName;
+	}
+	Assert::IsFalse(common.shmNamePrefix.empty(),
+		L"CommonProcessArgs.shmNamePrefix must be set so a non-production ETW session name can be derived");
+	return common.shmNamePrefix + "_etw";
+}
+
+inline void AssertIsolatedFromProductionServiceNames_(const CommonProcessArgs& common)
+{
+	Assert::IsFalse(common.ctrlPipe.empty(),
+		L"CommonProcessArgs.ctrlPipe must be set to a non-production test pipe name");
+	Assert::IsFalse(common.shmNamePrefix.empty(),
+		L"CommonProcessArgs.shmNamePrefix must be set to a non-production test shm prefix");
+
+	const auto pipeBase = NormalizeControlPipeBaseName_(common.ctrlPipe);
+	const auto productionPipeBase = NormalizeControlPipeBaseName_(gid::defaultControlPipeName);
+	Assert::IsFalse(EqualsIgnoreCaseAscii_(pipeBase, productionPipeBase),
+		L"Test control pipe must not use the production shared service pipe name");
+
+	Assert::IsFalse(EqualsIgnoreCaseAscii_(common.shmNamePrefix, R"(Global\pm_svc_shm)"),
+		L"Test shm prefix must not use the production shared service shm prefix");
+	Assert::IsFalse(EqualsIgnoreCaseAscii_(common.shmNamePrefix, "pm_svc_shm"),
+		L"Test shm prefix must not use the production shared service shm prefix");
+
+	const auto etwName = ResolveTestEtwSessionName_(common);
+	Assert::IsFalse(EqualsIgnoreCaseAscii_(etwName, "PMService"),
+		L"Test ETW session name must not use the production shared service ETW session name");
+}
 
 inline std::vector<std::string> SplitVerboseModulesArgs_(const std::string& raw)
 {
@@ -130,6 +208,14 @@ public:
 		}
 		return false;
 	}
+	void CloseInput()
+	{
+		pipeTo_.close();
+	}
+	void WriteStdin(const std::string& text)
+	{
+		as::write(pipeTo_, as::buffer(text));
+	}
 	std::string Command(const std::string& command)
 	{
 		const auto prefix = GetCommandPrefix_();
@@ -183,7 +269,14 @@ public:
 	{
 		Assert::IsTrue(process_.running());
 		Assert::AreEqual("quit-ok"s, Command("quit"));
-		process_.wait();
+		static constexpr auto kServiceExitTimeout = 15s;
+		if (!WaitForExit(kServiceExitTimeout)) {
+			Logger::WriteMessage(std::format(
+				"Service did not exit within {}s after quit; terminating\n",
+				kServiceExitTimeout.count()).c_str());
+			Murder();
+			return;
+		}
 	}
 	void Ping()
 	{
@@ -225,6 +318,7 @@ private:
 	std::vector<std::string> MakeArgs_(const std::vector<std::string>& customArgs,
 		const CommonProcessArgs& common)
 	{
+		AssertIsolatedFromProductionServiceNames_(common);
 		std::vector<std::string> allArgs{
 			"--control-pipe"s, common.ctrlPipe,
 			"--shm-name-prefix"s, common.shmNamePrefix,
@@ -236,6 +330,10 @@ private:
 		};
 		AppendVerboseModulesArgs_(allArgs, common.logVerboseModules, "--log-verbose-modules");
 		allArgs.append_range(customArgs);
+		// Always force a non-production ETW session name last so customArgs cannot
+		// omit it and fall through to the production default ("PMService").
+		allArgs.push_back("--etw-session-name"s);
+		allArgs.push_back(ResolveTestEtwSessionName_(common));
 		return allArgs;
 	}
 };
@@ -276,14 +374,88 @@ private:
 	}
 };
 
-// PresentBench child process for a reliable presenting target process
+inline std::string LocatePresentBench2Executable_()
+{
+	if (std::filesystem::exists("PresentBench2.exe")) {
+		return "PresentBench2.exe";
+	}
+	if (std::filesystem::exists(R"(..\..\Tools\PresentBench2\PresentBench2.exe)")) {
+		return R"(..\..\Tools\PresentBench2\PresentBench2.exe)";
+	}
+	return "PresentBench2.exe";
+}
+
+// PresentBench2 child process for tests that only need a reliable presenting target.
 class PresenterProcess : public TestProcess
 {
 public:
 	PresenterProcess(as::io_context& ioctx, JobManager& jm, const std::vector<std::string>& customArgs)
 		:
-		TestProcess{ ioctx, jm, R"(..\..\Tools\PresentBench.exe)", customArgs }
+		TestProcess{ ioctx, jm, LocatePresentBench2Executable_(), MakeArgs_(customArgs) }
 	{}
+private:
+	static std::vector<std::string> MakeArgs_(const std::vector<std::string>& customArgs)
+	{
+		std::vector<std::string> args{
+			"--dx12"s,
+			"--width"s, "320"s,
+			"--height"s, "240"s,
+			"--frame-sleep"s, "10"s,
+		};
+		args.append_range(customArgs);
+		return args;
+	}
+};
+
+// PresentBench2 with stdio control protocol for agent/API2 instrumentation tests.
+class PresentBench2Process : public ConnectedTestProcess
+{
+public:
+	PresentBench2Process(as::io_context& ioctx, JobManager& jm, const std::vector<std::string>& customArgs)
+		:
+		ConnectedTestProcess{ ioctx, jm, LocatePresentBench2Executable_(), MakeArgs_(customArgs) }
+	{}
+	~PresentBench2Process() override
+	{
+		if (process_.running()) {
+			try { Quit(); }
+			catch (...) {
+				::TerminateProcess(process_.native_handle(), 0xDEAD);
+				process_.wait();
+			}
+		}
+	}
+	void Quit()
+	{
+		Assert::IsTrue(process_.running());
+		Assert::AreEqual("quit-ok"s, Command("quit"));
+		if (!WaitForExit(2s)) {
+			Logger::WriteMessage(
+				"PresentBench2 did not exit within 2s after quit; terminating\n");
+			Murder();
+		}
+	}
+	std::string StatusJson()
+	{
+		return Command("status");
+	}
+	std::string CapabilitiesJson()
+	{
+		return Command("capabilities");
+	}
+private:
+	static std::vector<std::string> MakeArgs_(const std::vector<std::string>& customArgs)
+	{
+		std::vector<std::string> args{
+			"--enable-stdio-control"s,
+			"--dx12"s,
+			"--width"s, "320"s,
+			"--height"s, "240"s,
+			"--frame-sleep"s, "10"s,
+		};
+		args.append_range(customArgs);
+		return args;
+	}
 };
 
 // original presentmon console application
@@ -354,8 +526,12 @@ private:
 			"--control-pipe"s, common.ctrlPipe,
 			"--shm-name-prefix"s, common.shmNamePrefix,
 			"--middleware-dll-path"s, "PresentMonAPI2.dll"s,
-			"--ui-option"s, "url"s, "about:blank"s,
 		};
+		if (!common.launchAppUi) {
+			allArgs.append_range(std::vector<std::string>{
+				"--ui-option"s, "url"s, "about:blank"s,
+			});
+		}
 		AppendVerboseModulesArgs_(allArgs, common.logVerboseModules, "--log-verbose-modules");
 		allArgs.append_range(customArgs);
 		return allArgs;
@@ -432,6 +608,10 @@ public:
 	{
 		return PresenterProcess{ ioctx_, jobMan_, args };
 	}
+	PresentBench2Process LaunchPresentBench2(const std::vector<std::string>& args = {})
+	{
+		return PresentBench2Process{ ioctx_, jobMan_, args };
+	}
 	OpmProcess LaunchOpm(const std::vector<std::string>& args = {})
 	{
 		return OpmProcess{ ioctx_, jobMan_, args };
@@ -452,13 +632,20 @@ public:
 	{
 		return std::make_unique<KernelProcess>(ioctx_, jobMan_, args, GetCommonArgs());
 	}
+	const std::string& GetControlPipeName() const
+	{
+		return GetCommonArgs().ctrlPipe;
+	}
 	virtual const CommonProcessArgs& GetCommonArgs() const = 0;
 private:
 	// functions
 	void StartService_(const std::vector<std::string>& args, const CommonProcessArgs& common)
 	{
+		AssertIsolatedFromProductionServiceNames_(common);
 		// make sure ioctx thread is running and keep it running until service launches
 		auto workGuard = ReserveIoctxThread_();
+		Assert::IsTrue(util::pipe::DuplexPipe::WaitForVacancy(common.ctrlPipe, svcPipeTimeout_),
+			L"Timed out waiting for control pipe vacancy before service start");
 		// launch the service
 		service.emplace(ioctx_, jobMan_, args, common);
 		// ensure that service pipe is available

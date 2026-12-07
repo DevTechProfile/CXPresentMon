@@ -10,6 +10,7 @@
 #include "../AppCef/source/util/cact/StalePidAction.h"
 #include "../AppCef/source/util/cact/HotkeyFiredAction.h"
 #include "../AppCef/source/util/UiProcessGuard.h"
+#include "../AppCef/source/util/CliOptions.h"
 #include "../PresentMonAPIWrapper/PresentMonAPIWrapper.h"
 #include "../PresentMonAPIWrapper/StaticQuery.h"
 #include "../Interprocess/source/SystemDeviceId.h"
@@ -17,6 +18,8 @@
 #include <Core/source/cli/CliOptions.h>
 #include <PresentMonAPI2Loader/Loader.h>
 #include <Core/source/infra/LogSetup.h>
+#include <Core/source/infra/LoggingConfigurationStore.h>
+#include <CommonUtilities/log/Verbose.h>
 #include <Core/source/pmon/FrameMetricCapabilitiesCsv.h>
 #include <CommonUtilities/file/PathUtils.h>
 #include <CommonUtilities/win/Utilities.h>
@@ -28,6 +31,9 @@
 #include <boost/process/v2/windows/as_user_launcher.hpp>
 #include <ranges>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <exception>
 #include <filesystem>
 
 using namespace pmon;
@@ -39,33 +45,46 @@ namespace as = boost::asio;
 
 namespace kproc
 {
-	using KernelServer = ipc::act::SymmetricActionServer<kact::KernelExecutionContext>;
+	using KernelServer = ipc::act::SymmetricActionServer<kact::KernelExecutionContext, ipc::act::PairedSinglePeerServerPolicy>;
 
 	namespace cact = p2c::client::util::cact;
 
 	class KernelHandler : public p2c::kern::KernelHandler
 	{
 	public:
-		KernelHandler(KernelServer& server) : server_{ server } {}
+		KernelHandler(KernelServer& server) : server_{ &server } {}
+		void Detach()
+		{
+			std::lock_guard lk{ mtx_ };
+			server_ = nullptr;
+		}
 		void OnTargetLost(uint32_t pid) override
 		{
-			server_.DispatchDetached(cact::TargetLostAction::Params{ pid });
+			Send_(cact::TargetLostAction::Params{ pid });
 		}
 		void OnOverlayDied() override
 		{
-			server_.DispatchDetached(cact::OverlayDiedAction::Params{});
+			Send_(cact::OverlayDiedAction::Params{});
 		}
 		void OnPresentmonInitFailed() override
 		{
-			server_.DispatchDetached(cact::PresentmonInitFailedAction::Params{});
+			Send_(cact::PresentmonInitFailedAction::Params{});
 		}
 		void OnStalePidSelected() override
 		{
-			server_.DispatchDetached(cact::StalePidAction::Params{});
+			Send_(cact::StalePidAction::Params{});
 		}
 	private:
-		// data
-		KernelServer& server_;
+		template<class Params>
+		void Send_(Params&& params)
+		{
+			std::lock_guard lk{ mtx_ };
+			if (server_) {
+				server_->DispatchDetached(std::forward<Params>(params));
+			}
+		}
+		std::mutex mtx_;
+		KernelServer* server_ = nullptr;
 	};
 	class HeadlessKernelHandler : public p2c::kern::KernelHandler
 	{
@@ -94,14 +113,24 @@ namespace kproc
 		::pmon::util::win::Event stopEvent_;
 	};
 
+	bool IsRedirectedStdHandle_(DWORD stdHandle)
+	{
+		const auto type = GetFileType(GetStdHandle(stdHandle));
+		return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+	}
+
 	bool TryAttachToParentConsole_()
 	{
+		const bool stdinRedirected = IsRedirectedStdHandle_(STD_INPUT_HANDLE);
 		if (AttachConsole(ATTACH_PARENT_PROCESS)) {
 			// Rebind stdout/stderr to the console
 			FILE* f;
 			freopen_s(&f, "CONOUT$", "w", stdout);
 			freopen_s(&f, "CONOUT$", "w", stderr);
-			freopen_s(&f, "CONIN$", "r", stdin);
+			// Preserve redirected stdin for automation commands such as %q.
+			if (!stdinRedirected) {
+				freopen_s(&f, "CONIN$", "r", stdin);
+			}
 			return true;
 		}
 		return false;
@@ -248,6 +277,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		util::log::IdentificationTable::AddThisThread("main");
 		// if we were run from a parent with a console (terminal?), try to attach there
 		const bool fromTerminal = TryAttachToParentConsole_();
+		// Redirected output identifies automation and test launches that have no console.
+		// Report parse errors through the redirected stream so a modal dialog cannot block them.
+		const bool outputRedirected = IsRedirectedStdHandle_(STD_OUTPUT_HANDLE) ||
+			IsRedirectedStdHandle_(STD_ERROR_HANDLE);
 		// parse the command line arguments and make them globally available
 		if (auto err = cli::Options::Init(__argc, __argv, true)) {
 			if (*err == 0) {
@@ -263,7 +296,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 				}
 			}
 			else {
-				if (fromTerminal) {
+				if (fromTerminal || outputRedirected) {
 					std::cerr << cli::Options::GetDiagnostics() << std::endl;
 				}
 				else {
@@ -277,11 +310,18 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		if (opt.logFolder) {
 			infra::util::FolderResolver::SetLogPathOverride(util::str::ToWide(*opt.logFolder));
 		}
+		std::optional<DWORD> captureTargetPid;
+		std::shared_ptr<util::win::Event> captureStopCommandEvent;
 		// do some post validation here
 		if (opt.subcCapture.Active()) {
 			// make sure target is specified
 			if (!opt.capTargetName && !opt.capTargetPid) {
 				std::cerr << "Must specify one of --target-name or --target-pid for capture" << std::endl;
+				return -1;
+			}
+			if (opt.capWaitForTarget && *opt.capWaitForTarget != cli::Options::waitForTargetIndefinitely &&
+				*opt.capWaitForTarget <= 0.) {
+				std::cerr << "--wait-for-target timeout must be positive" << std::endl;
 				return -1;
 			}
 		}
@@ -351,9 +391,19 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		}
 
 		// create logging system and ensure cleanup before main ext
+		// Keep the generic early log active while the persisted store loads.
 		LogChannelManager zLogMan_;
 
-		// configure the logging system (partially based on command line options)
+		// Load kproc-owned logging.json, then merge explicit CLI overrides before
+		// applying normal logging configuration. Fail-open: logging must not abort startup.
+		try {
+			LoggingConfigurationStore::Get().InitializeFromDiskAndCli(opt);
+		}
+		catch (...) {
+			pmlog_error(util::ReportException());
+		}
+
+		// configure the logging system (store effective + remaining CLI options)
 		ConfigureLogging();
 
 #ifndef NDEBUG
@@ -374,6 +424,80 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 			}
 		}
 
+		// Resolve capture target before service/kernel so --wait-for-target can arm without
+		// StartTracking retries. Logging is already configured so failures stay in the log.
+		if (opt.subcCapture.Active()) {
+			// Start listening before target discovery so an armed --wait-for-target
+			// capture can be cancelled with the same %q command as an active capture.
+			captureStopCommandEvent = std::make_shared<util::win::Event>();
+			std::thread{ [captureStopCommandEvent] {
+				std::ios::sync_with_stdio(false);
+				for (std::string line; std::getline(std::cin, line);) {
+					const auto trimmed = util::str::TrimWhitespace(line);
+					if (trimmed == "%q") {
+						captureStopCommandEvent->Set();
+						break;
+					}
+				}
+			} }.detach();
+			if (opt.capTargetPid) {
+				try {
+					util::win::OpenProcess(*opt.capTargetPid);
+					captureTargetPid = *opt.capTargetPid;
+				}
+				catch (...) {
+					pmlog_error("Failed to find any process with specified pid")
+						.pmwatch(*opt.capTargetPid).no_trace();
+					return -1;
+				}
+			}
+			else if (opt.capTargetName) {
+				const auto target = util::str::ToWide(util::str::ToLower(*opt.capTargetName));
+				auto ResolveTargetPid_ = [&]() -> std::optional<DWORD> {
+					const auto procs = util::win::ProcessMapBuilder{}.AsNameMap(true);
+					const auto it = procs.find(target);
+					if (it != procs.end()) {
+						return it->second.pid;
+					}
+					return std::nullopt;
+				};
+				if (auto found = ResolveTargetPid_()) {
+					captureTargetPid = *found;
+				}
+				else if (!opt.capWaitForTarget) {
+					pmlog_error("Failed to find any processes matching supplied main module name")
+						.pmwatch(*opt.capTargetName).no_trace();
+					return -1;
+				}
+				else {
+					const auto timeoutSec = *opt.capWaitForTarget == cli::Options::waitForTargetIndefinitely
+						? std::optional<double>{}
+						: std::optional{ *opt.capWaitForTarget };
+					std::cout << "Waiting for process '" << *opt.capTargetName << "'..." << std::endl;
+					pmlog_info("Waiting for capture target process").pmwatch(*opt.capTargetName);
+					const auto deadline = timeoutSec
+						? std::optional{ std::chrono::steady_clock::now() + *timeoutSec * 1s }
+						: std::nullopt;
+					for (;;) {
+						if (util::win::WaitAnyEventFor(50ms, *captureStopCommandEvent)) {
+							pmlog_info("Capture wait terminated by %q command");
+							std::cerr << "Capture terminated by %q command." << std::endl;
+							return 0;
+						}
+						if (auto found = ResolveTargetPid_()) {
+							captureTargetPid = *found;
+							break;
+						}
+						if (deadline && std::chrono::steady_clock::now() >= *deadline) {
+							pmlog_error("Timed out waiting for process matching supplied main module name")
+								.pmwatch(*opt.capTargetName).no_trace();
+							return -1;
+						}
+					}
+				}
+			}
+		}
+
 		// set the app id so that windows get grouped
 		// TODO: verify operation when multiple app instances running concurrently
 		SetCurrentProcessExplicitAppUserModelID(L"Intel.PresentMon");
@@ -382,8 +506,6 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 			bid::BuildIdShortHash(), !bid::BuildIdDirtyFlag()));
 
 		// launch the service as a child process if desired (typically during development)
-		const auto logSvcPipe = opt.logSvcPipe.AsOptional().value_or(
-			std::format("pm2-child-svc-log-{}", GetCurrentProcessId()));
 		as::io_context ioctx;
 		std::optional<bp2::basic_process<as::io_context::executor_type>> svcChild;
 		if (opt.svcAsChild) {
@@ -393,14 +515,11 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 				"--shm-name-prefix"s, *opt.shmNamePrefix,
 				"--etw-session-name"s, *opt.etwSessionName,
 				"--log-level"s, util::log::GetLevelName(util::log::GlobalPolicy::Get().GetLogLevel()),
-				"--log-pipe-name"s, logSvcPipe,
 				"--enable-stdio-log"s,
 			};
-			// append verbose module options
-			if (opt.logVerboseModules) {
-				args.push_back("--log-verbose-modules"s);
-				args.append_range(*opt.logVerboseModules | vi::transform(util::log::GetVerboseModuleName));
-			}
+			// append verbose module options from effective logging configuration
+			LoggingConfigurationStore::AppendVerboseModuleArgs(args, "--log-verbose-modules",
+				LoggingConfigurationStore::Get().GetEffective().verboseModules);
 			for (auto& f : *opt.svcFlags) {
 				args.push_back("--" + f);
 			}
@@ -418,15 +537,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 				svcChild = bp2::windows::default_launcher{}(ioctx, "PresentMonService.exe"s, std::move(args));
 			}
 			// wait for pipe availability of service api
-			if (!::pmon::util::win::WaitForNamedPipe(*opt.controlPipe + "-in", 1500000)) {
+			if (!::pmon::util::win::WaitForNamedPipe(*opt.controlPipe, 1500000)) {
 				pmlog_error("timeout waiting for child service control pipe to go online");
 				return -1;
 			}
-		}
-
-		if (opt.logSvcPipeEnable) {
-			// connect to service's log pipe (best effort)
-			ConnectToLoggingSourcePipe(logSvcPipe);
 		}
 
 		//// connect to the middleware diagnostic layer (not generally used by ipm since we connect
@@ -549,13 +663,16 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		p2c::kern::Kernel* pKernel = nullptr;
 		// active object that creates a window and sinks raw input messages to listen for hotkey presses
 		p2c::win::Hotkeys hotkeys;
-		// this server receives a connection from the CEF render process
-		const auto actName = std::format(R"(\\.\pipe\ipm-cef-channel-{})", GetCurrentProcessId());
-		KernelServer server{ kact::KernelExecutionContext{ .ppKernel = &pKernel, .pHotkeys = &hotkeys },
-			actName, 1, "D:(A;;GA;;;WD)S:(ML;;NW;;;ME)", headless };
+		// this server serves the UI. It has no listening pipe: each UI launch gets a private pipe pair
+		// whose client end only that UI inherits (OpenPairedSession), so no other process can connect
+		auto pServer = std::make_unique<KernelServer>(kact::KernelExecutionContext{ .ppKernel = &pKernel, .pHotkeys = &hotkeys },
+			std::format("pm-kernel-ui-{}", GetCurrentProcessId()),
+			util::pipe::DuplexPipe::GetPrivateControlPipeSecurityString(false), headless);
 		// set the hotkey manager to send notifications via the action server
-		hotkeys.SetHandler([&](int action) {
-			server.DispatchDetached(p2c::client::util::cact::HotkeyFiredAction::Params{ .actionId = action });
+		hotkeys.SetHandler([&pServer](int action) {
+			if (pServer) {
+				pServer->DispatchDetached(p2c::client::util::cact::HotkeyFiredAction::Params{ .actionId = action });
+			}
 		});
 		// select which handler to use for kernel async events/signals
 		auto pKernelHandler = [&]() -> std::unique_ptr<::p2c::kern::KernelHandler> {
@@ -565,13 +682,37 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 			}
 			else {
 				// this handler receives events from the kernel and transmits them to the render process via the server
-				return std::make_unique<KernelHandler>(server);
+				return std::make_unique<KernelHandler>(*pServer);
 			}
 		}();
 		// the kernel manages the PresentMon data collection and the overlay rendering
 		p2c::kern::Kernel kernel{ pKernelHandler.get(), headless};
 		// new we set this pointer, giving the server access to the Kernel
 		pKernel = &kernel;
+		// Destroyed first: stop hotkeys, join and destroy the server while Kernel is alive.
+		struct ActionServerTeardown_
+		{
+			p2c::win::Hotkeys& hotkeys;
+			std::unique_ptr<KernelServer>& server;
+			KernelHandler* handler = nullptr;
+			~ActionServerTeardown_()
+			{
+				hotkeys.Stop();
+				if (handler) {
+					handler->Detach();
+				}
+				if (!server) {
+					return;
+				}
+				server->BeginShutdown();
+				if (!server->WaitForShutdown()) {
+					pmlog_error("Kernel action server runner did not stop while Kernel was still alive");
+					std::terminate();
+				}
+				server.reset();
+			}
+		} actionServerTeardown_{ hotkeys, pServer,
+			dynamic_cast<KernelHandler*>(pKernelHandler.get()) };
 		// run the UI when not headless
 		if (!headless) {
 			uint64_t uiLaunchAttempt = 0;
@@ -579,14 +720,10 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 				// compose optional cli args for cef process tree
 				auto args = std::vector<std::string>{
 					opt.filesWorking ? "--p2c-files-working"s : ""s,
-					opt.traceExceptions ? "--p2c-trace-exceptions"s : ""s,
-					opt.logFolder ? "--p2c-log-folder"s : ""s, *opt.logFolder,
 				} | vi::filter(std::not_fn(&std::string::empty)) | rn::to<std::vector>();
-				// forward verbose module options
-				if (opt.logVerboseModules) {
-					args.push_back("--p2c-log-verbose-modules"s);
-					args.append_range(*opt.logVerboseModules | vi::transform(util::log::GetVerboseModuleName));
-				}
+				// Forward effective diagnostic logging settings (persisted + CLI + UI).
+				args.append_range(LoggingConfigurationStore::BuildCefLaunchArgs(
+					LoggingConfigurationStore::Get().GetEffective()));
 				bool allOriginsAllowed = false;
 				for (auto& f : *opt.uiFlags) {
 					if (f == "enable-chromium-debug") {
@@ -595,6 +732,13 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 						allOriginsAllowed = true;
 					}
 					args.push_back("--p2c-" + f);
+				}
+				if (kernel.InitializationFailed()) {
+					const auto classification = kernel.ServiceUnavailable()
+						? p2c::client::util::cli::PresentmonInitFailure::ServiceUnavailable
+						: p2c::client::util::cli::PresentmonInitFailure::Generic;
+					args.push_back("--p2c-presentmon-init-failed");
+					args.push_back(p2c::client::util::cli::PresentmonInitFailureToken(classification));
 				}
 				for (auto& o : *opt.uiOptions) {
 					if (o.first == "url" && is_debug && !allOriginsAllowed) {
@@ -605,12 +749,16 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 					args.push_back(o.second);
 				}
 				const auto cefLogPipe = std::format("pm-ui-log-{}-{}", GetCurrentProcessId(), uiLaunchAttempt++);
+				// a new pipe pair for this UI; this also ends the session of any UI launched before it
+				auto uiPipe = pServer->OpenPairedSession();
+				// the launcher passes on only listed handles, and each must be marked inheritable
+				if (!SetHandleInformation(uiPipe, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
+					pmlog_error("Failed to make the UI pipe handle inheritable").hr();
+				}
 				// add fixed CLI options to the args vector
 				args.append_range(std::vector{
-					"--p2c-log-level"s, util::log::GetLevelName(*opt.logLevel),
-					"--p2c-log-trace-level"s, util::log::GetLevelName(*opt.logTraceLevel),
 					"--p2c-ui-mutex-name"s, *opt.uiMutexName,
-					"--p2c-act-name"s, actName,
+					"--p2c-act-handle"s, std::to_string((uintptr_t)uiPipe.Get()),
 					"--p2c-log-pipe-name"s, cefLogPipe
 				});
 				// launch the CEF browser process, which in turn launches all the other processes in the CEF process constellation
@@ -620,22 +768,37 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 					::pmon::util::file::ScopedWorkingDirectory setInstallWorkingDirectory{
 						infra::util::FolderResolver::ResolveInstallPath()
 					};
+					// the UI inherits the pipe handle and no other handle; auto, because the launchers'
+					// call operators are not virtual and must be called on the concrete type
+					auto launch = [&](auto& launcher) {
+						launcher.inherited_handles.push_back(uiPipe.Get());
+						return launcher(ioctx, "PresentMonUI.exe"s, args);
+					};
 					if (util::win::WeAreElevated()) {
+						// No fallback to an elevated UI: Chromium would relaunch it de-elevated,
+						// and the relaunched UI does not inherit the kernel pipe, so it could never connect.
 						try {
 							pmlog_info("detected elevation, attempting integrity downgrade");
 							auto mediumTokenPack = util::win::PrepareMediumIntegrityToken();
-							return bp2::windows::as_user_launcher{ mediumTokenPack.hMediumToken.Get() }(
-								ioctx, "PresentMonUI.exe"s, args
-								);
+							bp2::windows::as_user_launcher launcher{ mediumTokenPack.hMediumToken.Get() };
+							return launch(launcher);
 						}
 						catch (...) {
-							pmlog_warn(util::ReportException("Failed to downgrade integrity, falling back to standard process spawn"));
+							pmlog_error(util::ReportException("Failed to launch the UI at reduced integrity"));
+							MessageBoxW(nullptr,
+								L"Intel PresentMon could not start its window with reduced privileges. "
+								L"Start Intel PresentMon without \"Run as administrator\".",
+								L"Intel PresentMon",
+								MB_ICONERROR | MB_APPLMODAL | MB_SETFOREGROUND);
+							throw;
 						}
 					}
-					return bp2::windows::default_launcher{}(
-						ioctx, "PresentMonUI.exe"s, args
-						);
+					bp2::windows::default_launcher launcher;
+					return launch(launcher);
 				}();
+				// The UI has its own copy now. Ours must not stay open: the session ends only when
+				// every copy of the client end is closed, which is how the kernel sees the UI exit.
+				uiPipe = util::win::Handle{};
 
 				KillOnCloseJob uiJob{ cefChild.native_handle() };
 
@@ -660,32 +823,12 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 		}
 		// TODO: organize headless CLI code into own source modules
 		else if (opt.subcCapture.Active()) {
-			DWORD pid;
-			if (opt.capTargetPid) {
-				pmlog_info("Running headless capture").pmwatch(*opt.capTargetPid);
-				try {
-					util::win::OpenProcess(*opt.capTargetPid);
-					pid = *opt.capTargetPid;
-				}
-				catch (...) {
-					pmlog_error("Failed to find any process with specified pid")
-						.pmwatch(*opt.capTargetPid).no_trace();
-					return -1;
-				}
+			if (!captureTargetPid) {
+				pmlog_error("Capture target was not resolved before capture start").no_trace();
+				return -1;
 			}
-			else if (opt.capTargetName) {
-				pmlog_info("Running headless capture").pmwatch(*opt.capTargetName);
-				const auto procs = util::win::ProcessMapBuilder{}.AsNameMap(true);
-				const auto target = util::str::ToWide(util::str::ToLower(*opt.capTargetName));
-				try {
-					pid = procs.at(target).pid;
-				}
-				catch (...) {
-					pmlog_error("Failed to find any processes matching supplied main module name")
-						.pmwatch(*opt.capTargetName).no_trace();
-					return -1;
-				}
-			}
+			const auto pid = *captureTargetPid;
+			pmlog_info("Running headless capture").pmwatch(pid);
 			auto fullPathOverride = opt.capOutput.AsOptional().transform([](const auto& path) {
 				return util::str::ToWide(path);
 			});
@@ -703,25 +846,12 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 			std::cout << "Starting capture..." << std::endl;
 			kernel.PushSpec(std::move(pSpec));
 			kernel.SetCapture(true);
-			// setup thread to handle stdin commands (currently only stop capture -> quit)
-			util::win::Event stopCommandEvent;
-			std::thread{ [&] {
-				std::ios::sync_with_stdio(false);
-				for (std::string line; std::getline(std::cin, line);) {
-					const auto trimmed = util::str::TrimWhitespace(line);
-					if (trimmed == "%q") {
-						stopCommandEvent.Set();
-						break;
-					}
-				}
-				pmlog_dbg("Exiting stdin command listener thread");
-			} }.detach();
 			// wait for desired capture duration, with option to wake early on kernel signal or %q command
 			if (opt.capDuration) {
 				const auto dur = *opt.capDuration * 1s + 0.3s;
 				auto res = util::win::WaitAnyEventFor(dur,
 					dynamic_cast<HeadlessKernelHandler*>(pKernelHandler.get())->stopEvent_,
-					stopCommandEvent);
+					*captureStopCommandEvent);
 				if (!res) {
 					std::cout << "Capture complete." << std::endl;
 				}
@@ -735,7 +865,7 @@ int APIENTRY WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLi
 			else { // wait indefinitely until %q command received or kernel signal
 				if (util::win::WaitAnyEvent(
 					dynamic_cast<HeadlessKernelHandler*>(pKernelHandler.get())->stopEvent_,
-					stopCommandEvent) == 1) {
+					*captureStopCommandEvent) == 1) {
 					std::cerr << "Capture terminated by %q command." << std::endl;
 				}
 				else {

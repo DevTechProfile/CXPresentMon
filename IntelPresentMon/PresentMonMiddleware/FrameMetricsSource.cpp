@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2025 Intel Corporation
+// Copyright (C) 2025 Intel Corporation
 #include "FrameMetricsSource.h"
 #include <algorithm>
 
@@ -40,22 +40,8 @@ namespace pmon::mid
 
 	void SwapChainState::ProcessFrame(const util::metrics::FrameData& frame, util::QpcConverter& qpc)
 	{
-		auto frameCopy = frame;
-		auto ready = unified_.Enqueue(std::move(frameCopy), util::metrics::MetricsVersion::V2);
-		for (auto& item : ready) {
-			auto& present = item.presentPtr ? *item.presentPtr : item.present;
-			auto* nextPtr = item.nextDisplayedPtr;
-
-			auto computed = util::metrics::ComputeMetricsForPresent(
-				qpc,
-				present,
-				nextPtr,
-				unified_.swapChain,
-				util::metrics::MetricsVersion::V2);
-
-			for (auto& cm : computed) {
-				PushMetrics_(cm.metrics);
-			}
+		for (auto& row : unified_.ProcessPresent(qpc, frame)) {
+			PushMetrics_(row.computed.metrics);
 		}
 	}
 
@@ -173,7 +159,8 @@ namespace pmon::mid
 		}
 	}
 
-	FrameMetricsSource::FrameMetricsSource(ipc::MiddlewareComms& comms, uint32_t processId, size_t perSwapChainCapacity,
+	FrameMetricsSource::FrameMetricsSource(ipc::MiddlewareComms& comms, uint32_t processId,
+		const std::string& frameSegmentName, size_t perSwapChainCapacity,
 		std::function<void(uint64_t)> progressCallback)
 		:
 		comms_{ comms },
@@ -181,8 +168,7 @@ namespace pmon::mid
 		perSwapChainCapacity_{ perSwapChainCapacity == 0 ? size_t{ 1 } : perSwapChainCapacity },
 		progressCallback_{ std::move(progressCallback) }
 	{
-		// open the data store from ipc
-		comms_.OpenFrameDataStore(processId_);
+		comms_.OpenFrameDataStore(processId_, frameSegmentName);
 		pStore_ = &comms_.GetFrameDataStore(processId_);
 		const auto range = pStore_->frameData.GetSerialRange();
 		nextFrameSerial_ = range.first;

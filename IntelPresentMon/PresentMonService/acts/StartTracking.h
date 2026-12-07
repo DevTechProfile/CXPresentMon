@@ -30,13 +30,22 @@ namespace pmon::svc::acts
 		};
 		struct Response
 		{
+			std::string frameSegmentName;
+
 			template<class A> void serialize(A& ar) {
+				ar(frameSegmentName);
 			}
 		};
 	private:
 		friend class ACT_TYPE<ACT_NAME, ACT_EXEC_CTX>;
 		static Response Execute_(const ACT_EXEC_CTX& ctx, SessionContext& stx, Params&& in)
 		{
+			pmlog_dbg("StartTracking action entered")
+				.pmwatch(stx.remotePid)
+				.pmwatch(in.targetPid)
+				.pmwatch(in.isPlayback)
+				.pmwatch(in.isBackpressured)
+				.pmwatch(stx.trackedPids.size());
 			// playback mode compatibility check
 			const bool serviceIsPlayback = ctx.pPmon->IsPlayback();
 			if (serviceIsPlayback != in.isPlayback) {
@@ -65,6 +74,10 @@ namespace pmon::svc::acts
             }
             // build full tracking state for session sync
             auto trackedPids = ctx.GetTrackedPidSet();
+			pmlog_dbg("StartTracking gathered global tracking state")
+				.pmwatch(in.targetPid)
+				.pmwatch(trackedPids.size())
+				.pmwatch(trackedPids.contains(in.targetPid));
             // Backpressured playback frame rings are SPSC. Reject a second owner for the
             // same playback pid instead of trying to merge consumer cursors.
             if (in.isBackpressured && trackedPids.contains(in.targetPid)) {
@@ -74,34 +87,45 @@ namespace pmon::svc::acts
             }
             trackedPids.emplace(in.targetPid);
             // get the (possibly shared) segment (new or find operation in broadcaster)
-            auto pSegment = ctx.pPmon->GetBroadcaster().RegisterTarget(
+            auto segmentRef = ctx.pPmon->GetBroadcaster().RegisterTarget(
                 in.targetPid, in.isPlayback, in.isBackpressured);
+			pmlog_dbg("StartTracking registered frame data target")
+				.pmwatch(in.targetPid)
+				.pmwatch(segmentRef.segmentName)
+				.pmwatch(segmentRef.segment->GetStore().frameData.IsBackpressured());
             // the segment may have been created by an earlier session with a different mode;
             // reject the join rather than silently binding to a segment with incompatible
             // backpressure behavior.
-            if (pSegment->GetStore().frameData.IsBackpressured() != in.isBackpressured) {
+            if (segmentRef.segment->GetStore().frameData.IsBackpressured() != in.isBackpressured) {
                 pmlog_error("StartTracking backpressure mode conflicts with existing segment")
                     .pmwatch(in.targetPid)
                     .pmwatch(in.isBackpressured);
                 throw util::Except<ActionExecutionError>(PM_STATUS_BAD_ARGUMENT);
 			}
             if (auto sta = ctx.pPmon->UpdateTracking(trackedPids); sta != PM_STATUS_SUCCESS) {
-                pmlog_error("Start tracking call failed").code(sta);
+                pmlog_error("Start tracking call failed")
+					.code(sta)
+					.pmwatch(stx.remotePid)
+					.pmwatch(in.targetPid)
+					.pmwatch(trackedPids.size());
                 throw util::Except<ActionExecutionError>(sta);
             }
+			pmlog_dbg("StartTracking global tracking update completed")
+				.pmwatch(stx.remotePid)
+				.pmwatch(in.targetPid);
             // For SPSC backpressured playback, seed the service-owned read cursor to the
             // oldest currently readable frame and let this client advance it from there.
             if (in.isBackpressured) {
-                const auto initialSerial = pSegment->GetStore().frameData.GetSerialRange().first;
+                const auto initialSerial = segmentRef.segment->GetStore().frameData.GetSerialRange().first;
                 target.backpressureReadSerial = initialSerial;
                 ctx.pPmon->GetBroadcaster().UpdateReadSerial(in.targetPid, initialSerial);
             }
-            target.pSegment = std::move(pSegment);
+            target.pSegment = segmentRef.segment;
             stx.trackedPids.emplace(in.targetPid, std::move(target));
             ctx.UpdatePeriodicLogFlushing();
             pmlog_info(std::format("StartTracking action from [{}] targeting [{}]",
                 stx.remotePid, in.targetPid));
-            return {};
+            return Response{ .frameSegmentName = segmentRef.segmentName };
 		}
 	};
 

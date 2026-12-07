@@ -4,6 +4,7 @@
 #include <tchar.h>
 #include <iostream>
 
+#include "../CommonUtilities/test/CrtDiagnosticsRedirect.h"
 #include "Service.h"
 #include "CliOptions.h"
 #include "LogSetup.h"
@@ -18,6 +19,7 @@ using namespace pmon;
 // common entry point whether invoked as service or as app
 int CommonEntry(DWORD argc, LPTSTR* argv, bool asApp)
 {
+	pmon::util::test::MaybeInstallCrtAssertRedirect();
 	util::log::IdentificationTable::AddThisProcess("service");
 	util::log::IdentificationTable::AddThisThread("main");
 	logsetup::LogChannelManager logMan_;
@@ -47,6 +49,10 @@ int CommonEntry(DWORD argc, LPTSTR* argv, bool asApp)
 		bid::BuildIdTimestamp(),
 		log::GetLevelName(log::GlobalPolicy::Get().GetLogLevel()),
 		log::GetLevelName(PMLOG_BUILD_LEVEL_)));
+
+	if (const auto failCount = clio::Options::Get().recoveryFailCount.AsOptional()) {
+		pmlog_warn(std::format("SCM recovery start, fail count {}.", *failCount)).no_trace();
+	}
 
 	if (asApp) {
 		auto& svc = ConsoleDebugMockService::Get();

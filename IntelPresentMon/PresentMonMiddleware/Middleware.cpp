@@ -119,6 +119,8 @@ namespace pmon::mid
         const auto pipeName = pipeNameOverride.transform(&std::string::c_str)
             .value_or(pmon::gid::defaultControlPipeName);
 
+        EnsureSharedPresentMonServiceAvailableBeforePipeConnect(pipeName);
+
         // Try to open a named pipe to action server; wait for it, if necessary
         if (!pipe::DuplexPipe::WaitForAvailability(pipeName, 500)) {
             throw util::Except<ipc::PmStatusError>(PM_STATUS_PIPE_ERROR,
@@ -137,7 +139,27 @@ namespace pmon::mid
 
     Middleware& Middleware::operator=(Middleware&&) = default;
 
-    Middleware::~Middleware() = default;
+    Middleware::~Middleware() noexcept
+    {
+        try {
+            std::vector<uint32_t> trackedPids;
+            trackedPids.reserve(frameMetricsSources_.size());
+            for (const auto& entry : frameMetricsSources_) {
+                trackedPids.push_back(entry.first);
+            }
+            for (uint32_t pid : trackedPids) {
+                try {
+                    StopTracking(pid);
+                }
+                catch (...) {
+                    pmlog_warn(std::format("StopTracking failed during middleware teardown for pid [{}]", pid));
+                }
+            }
+        }
+        catch (...) {
+            pmlog_error(util::ReportException("Middleware teardown"));
+        }
+    }
     
     const PM_INTROSPECTION_ROOT* Middleware::GetIntrospectionData()
     {
@@ -156,9 +178,10 @@ namespace pmon::mid
             throw util::Except<ipc::PmStatusError>(PM_STATUS_ALREADY_TRACKING_PROCESS,
                 std::format("Process [{}] is already being tracked", targetPid));
         }
-        pActionClient_->DispatchSync(StartTracking::Params{ targetPid });
+        const auto trackRes = pActionClient_->DispatchSync(StartTracking::Params{ targetPid });
         frameMetricsSources_.emplace(targetPid,
-            std::make_unique<FrameMetricsSource>(*pComms_, targetPid, kFrameMetricsPerSwapChainCapacity));
+            std::make_unique<FrameMetricsSource>(*pComms_, targetPid, trackRes.frameSegmentName,
+                kFrameMetricsPerSwapChainCapacity));
 
         pmlog_info(std::format("Started tracking pid [{}]", targetPid)).diag();
     }
@@ -169,7 +192,7 @@ namespace pmon::mid
             throw util::Except<ipc::PmStatusError>(PM_STATUS_ALREADY_TRACKING_PROCESS,
                 std::format("Process [{}] is already being tracked", targetPid));
         }
-        pActionClient_->DispatchSync(StartTracking::Params{
+        const auto trackRes = pActionClient_->DispatchSync(StartTracking::Params{
             .targetPid = targetPid,
             .isPlayback = true,
             .isBackpressured = isBackpressured
@@ -186,8 +209,8 @@ namespace pmon::mid
             };
         }
         frameMetricsSources_.emplace(targetPid,
-            std::make_unique<FrameMetricsSource>(*pComms_, targetPid, kFrameMetricsPerSwapChainCapacity,
-                std::move(progressCallback)));
+            std::make_unique<FrameMetricsSource>(*pComms_, targetPid, trackRes.frameSegmentName,
+                kFrameMetricsPerSwapChainCapacity, std::move(progressCallback)));
 
         pmlog_info(std::format("Started playback tracking pid [{}]", targetPid)).diag();
     }
@@ -208,7 +231,7 @@ namespace pmon::mid
     const pmapi::intro::Root& mid::Middleware::GetIntrospectionRoot_()
     {
         if (!pIntroRoot_) {
-            pmlog_info("Creating and cacheing introspection root object").diag();
+            pmlog_dbg("Creating and cacheing introspection root object").diag();
             pIntroRoot_ = std::make_unique<pmapi::intro::Root>(GetIntrospectionData(), [this](auto p){FreeIntrospectionData(p);});
         }
         return *pIntroRoot_;
@@ -370,6 +393,26 @@ namespace pmon::mid
     bool Middleware::ServiceConnected() const
     {
         return pActionClient_->IsRunning();
+    }
+
+    const std::string& Middleware::GetServiceProductVersion() const
+    {
+        return pActionClient_->GetServiceProductVersion();
+    }
+
+    const std::string& Middleware::GetServiceBuildId() const
+    {
+        return pActionClient_->GetServiceBuildId();
+    }
+
+    const std::string& Middleware::GetServiceBuildTime() const
+    {
+        return pActionClient_->GetServiceBuildTime();
+    }
+
+    const std::string& Middleware::GetServiceBuildConfig() const
+    {
+        return pActionClient_->GetServiceBuildConfig();
     }
 
     FrameMetricsSource& Middleware::GetFrameMetricSource_(uint32_t pid) const

@@ -17,6 +17,8 @@ namespace clio
 	private: Group gc_{ this, "Connection", "Control client connection" }; public:
 		Option<std::string> etwSessionName{ this, "--etw-session-name", "PMService", "Name to use when creating the ETW session" };
 		Option<std::string> controlPipe{ this, "--control-pipe", "", "Name of the named pipe to use for the client-service control channel" };
+		Flag controlPipeAllowAuClients{ this, "--control-pipe-allow-au-clients",
+			"When using --control-pipe, allow authenticated users to connect (default: creator-only CO)" };
 		Option<std::string> shmNamePrefix{ this, "--shm-name-prefix", R"(Global\pm_svc_shm)", "Prefix to use when naming shared memory segments" };
 
 	private: Group gs_{ this, "Shared Memory", "Shared memory ring sizing" }; public:
@@ -26,6 +28,7 @@ namespace clio
 	private: Group gd_{ this, "Debugging", "Aids in debugging this tool" }; public:
 		Flag debug{ this, "--debug,-d", "Stall service by running in a loop after startup waiting for debugger to connect" };
 		Option<long long> timedStop{ this, "--timed-stop", -1, "Signal stop event after specified number of milliseconds" };
+		Option<uint32_t> recoveryFailCount{ this, "--recovery-fail-count", 0, "Failure count SCM passes when it starts the service on recovery" };
 
 	private: Group gr_{ this, "Playback", "Playback of recorded ETL files" }; public:
 		Option<std::string> etlTestFile{ this, "--etl-test-file", "", "Etl test file including necessary path", CLI::ExistingFile };
@@ -33,11 +36,9 @@ namespace clio
 
 	private: Group gl_{ this, "Logging", "Control logging behavior" }; public:
 		Option<std::string> logDir{ this, "--log-dir", "", "Enable logging to a file in the specified directory" };
-		Option<std::string> logPipeName{ this, "--log-pipe-name", pmon::gid::defaultLogPipeBaseName, "Name of the pipe to connect to for log IPC" };
 		Flag enableStdioLog{ this, "--enable-stdio-log", "Enable logging to stderr" };
 		Flag disableColorizedStdioLog{ this, "--disable-colorized-stdio-log", "Disable colorized stderr logging in console mode" };
 		Flag enableDebuggerLog{ this, "--enable-debugger-log", "Enable logging to system debugger" };
-		Flag disableIpcLog{ this, "--disable-ipc-log", "Disable logging to named pipe connection" };
 		Option<Level> logLevel{ this, "--log-level", Level::Error, "Severity to log at", logLevelTf_ };
 		Flag logNamePid{ this, "--log-name-pid", "Append PID to log files instead of timestamp" };
 		Option<std::vector<V>> logVerboseModules{ this, "--log-verbose-modules", {}, "Verbose logging modules to enable", logVmodTf_ };

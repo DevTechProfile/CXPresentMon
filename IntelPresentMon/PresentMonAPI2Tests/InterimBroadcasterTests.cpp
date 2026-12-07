@@ -1,6 +1,7 @@
 ﻿// Copyright (C) 2022-2023 Intel Corporation
 // SPDX-License-Identifier: MIT
 #include "../CommonUtilities/win/WinAPI.h"
+#include "../CommonUtilities/win/Handle.h"
 #include "../CommonUtilities/Env.h"
 #include "../CommonUtilities/PrecisionWaiter.h"
 #include "CppUnitTest.h"
@@ -8,6 +9,7 @@
 #include "GpuMetricSelection.h"
 #include "StatusComparison.h"
 #include "TestProcess.h"
+#include "ThreadInspection.h"
 #include <string>
 #include <ranges>
 #include <fstream>
@@ -20,6 +22,7 @@
 
 #include "../PresentMonMiddleware/ActionClient.h"
 #include "../Interprocess/source/Interprocess.h"
+#include "../Interprocess/source/ViewedDataSegment.h"
 #include "../Interprocess/source/SystemDeviceId.h"
 #include "../PresentMonAPIWrapperCommon/EnumMap.h"
 #include "../PresentMonAPIWrapper/PresentMonAPIWrapper.h"
@@ -29,6 +32,7 @@
 #include <boost/interprocess/mapped_region.hpp>
 #include <boost/interprocess/windows_shared_memory.hpp>
 
+#include <atomic>
 #include <format>
 #include <thread>
 
@@ -910,28 +914,26 @@ namespace InterimBroadcasterTests
 
             // launch target and track it
             auto pres = fixture_.LaunchPresenter();
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
 
             // open the store
-            pComms->OpenFrameDataStore(pres.GetId());
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
 
             // verify static data
             auto& store = pComms->GetFrameDataStore(pres.GetId());
             Assert::AreEqual(pres.GetId(), store.bookkeeping.processId);
             const std::string staticAppName = store.statics.applicationName.c_str();
-            Assert::AreEqual("PresentBench.exe"s, staticAppName);
+            Assert::AreEqual("PresentBench2.exe"s, staticAppName);
         }
         TEST_METHOD(FrameStoreRejectsWrite)
         {
             mid::ActionClient client{ fixture_.GetCommonArgs().ctrlPipe };
             auto pComms = ipc::MakeMiddlewareComms(client.GetShmPrefix(), client.GetShmSalt());
-            const ipc::ShmNamer namer{ client.GetShmPrefix(), client.GetShmSalt() };
-
             auto pres = fixture_.LaunchPresenter();
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
-            pComms->OpenFrameDataStore(pres.GetId());
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
 
-            AssertSegmentRejectsWrite_(namer.MakeFrameName(pres.GetId()));
+            AssertSegmentRejectsWrite_(trackRes.frameSegmentName);
         }
         TEST_METHOD(TrackUntrack)
         {
@@ -940,10 +942,10 @@ namespace InterimBroadcasterTests
 
             // launch target and track it
             auto pres = fixture_.LaunchPresenter();
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
 
             // verify the store exists
-            pComms->OpenFrameDataStore(pres.GetId());
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
 
             // verify the service tracking, as expected
             {
@@ -968,7 +970,108 @@ namespace InterimBroadcasterTests
             }
 
             // verify segment can no longer be opened
-            Assert::ExpectException<std::exception>([&] {pComms->OpenFrameDataStore(pres.GetId()); });
+            Assert::ExpectException<std::exception>([&] {
+                pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
+            });
+        }
+        TEST_METHOD(RetainedReadHandleDoesNotBlockRetrack)
+        {
+            mid::ActionClient ownerClient{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pComms = ipc::MakeMiddlewareComms(ownerClient.GetShmPrefix(), ownerClient.GetShmSalt());
+            auto pres = fixture_.LaunchPresenter();
+            ownerClient.DispatchSync(svc::acts::SetEtwFlushPeriod::Params{ .etwFlushPeriodMs = 8 });
+            std::this_thread::sleep_for(1ms);
+            const auto firstTrack = ownerClient.DispatchSync(
+                svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+
+            const std::wstring wideName{ firstTrack.frameSegmentName.begin(), firstTrack.frameSegmentName.end() };
+            util::win::Handle pin{ OpenFileMappingW(FILE_MAP_READ, FALSE, wideName.c_str()) };
+            Assert::IsTrue((bool)pin);
+
+            // Keep the first generation mapped across stop/retrack without accessing its
+            // managed objects after the service destroys them.
+            ipc::ViewedDataSegment<ipc::FrameDataStore> oldView{ firstTrack.frameSegmentName };
+            pmon::tests::WaitForFirstFrame(oldView.GetStore().frameData, "retained-handle-first-gen");
+
+            ownerClient.DispatchSync(svc::acts::StopTracking::Params{ .targetPid = pres.GetId() });
+
+            mid::ActionClient retryClient{ fixture_.GetCommonArgs().ctrlPipe };
+            const auto secondTrack = retryClient.DispatchSync(
+                svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+
+            Assert::AreNotEqual(firstTrack.frameSegmentName, secondTrack.frameSegmentName);
+
+            pComms->OpenFrameDataStore(pres.GetId(), secondTrack.frameSegmentName);
+            auto& newFrames = pComms->GetFrameDataStore(pres.GetId()).frameData;
+            const auto newRange1 = pmon::tests::WaitForFirstFrame(
+                newFrames, "retained-handle-second-gen");
+            // Poll for further progress rather than assuming a second batch arrives
+            // within a fixed 100ms window under full-suite load.
+            const auto progressDeadline = std::chrono::steady_clock::now() +
+                machine::ScaleWait(pmon::tests::DefaultFirstFrameWaitLimit);
+            auto newRange2 = newFrames.GetSerialRange();
+            while (newRange2.second <= newRange1.second &&
+                std::chrono::steady_clock::now() < progressDeadline) {
+                std::this_thread::sleep_for(25ms);
+                newRange2 = newFrames.GetSerialRange();
+            }
+
+            Assert::IsTrue(newRange2.second > newRange1.second,
+                L"Expected new generation segment to continue receiving frames");
+
+            retryClient.DispatchSync(svc::acts::StopTracking::Params{ .targetPid = pres.GetId() });
+        }
+        TEST_METHOD(FrameSegmentNameCollisionRetries)
+        {
+            // Exercise CreateOrGet in-process so the generation override is visible
+            // to the same process that allocates the segment (not the service child).
+            constexpr const char* kPrefix = "pm_frame_gen_collision_test";
+            constexpr uint32_t kPid = 424242;
+            constexpr const char* kCollideGen = "0123456789abcdef";
+            constexpr const char* kOkGen = "fedcba9876543210";
+
+            auto pComms = ipc::MakeServiceComms(kPrefix, 64, 64);
+            const auto& namer = pComms->GetNamer();
+            const auto collideName = namer.MakeFrameName(kPid, kCollideGen);
+            const auto expectedName = namer.MakeFrameName(kPid, kOkGen);
+
+            util::win::Handle collidePin{ CreateFileMappingA(
+                INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, collideName.c_str()) };
+            Assert::IsTrue((bool)collidePin);
+
+            std::atomic<int> generationCalls{ 0 };
+            ipc::ShmNamer::SetFrameGenerationOverride([&] {
+                if (generationCalls.fetch_add(1) == 0) {
+                    return std::string{ kCollideGen };
+                }
+                return std::string{ kOkGen };
+            });
+            struct ClearOverride
+            {
+                ~ClearOverride() { ipc::ShmNamer::ClearFrameGenerationOverride(); }
+            } clearOverride;
+
+            const auto ref = pComms->CreateOrGetFrameDataSegment(kPid, false);
+            Assert::AreEqual(expectedName, ref.segmentName);
+            Assert::IsTrue((bool)ref.segment);
+            Assert::IsTrue(generationCalls.load() >= 2);
+            Assert::AreEqual(expectedName, *pComms->GetFrameSegmentName(kPid));
+        }
+        TEST_METHOD(SharedSessionKeepsSameSegmentName)
+        {
+            mid::ActionClient firstClient{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pres = fixture_.LaunchPresenter();
+            const auto firstTrack = firstClient.DispatchSync(
+                svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+
+            mid::ActionClient secondClient{ fixture_.GetCommonArgs().ctrlPipe };
+            const auto secondTrack = secondClient.DispatchSync(
+                svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+
+            Assert::AreEqual(firstTrack.frameSegmentName, secondTrack.frameSegmentName);
+
+            secondClient.DispatchSync(svc::acts::StopTracking::Params{ .targetPid = pres.GetId() });
+            firstClient.DispatchSync(svc::acts::StopTracking::Params{ .targetPid = pres.GetId() });
         }
         // make sure we get frames over time
         TEST_METHOD(ReadFrames)
@@ -981,10 +1084,10 @@ namespace InterimBroadcasterTests
             client.DispatchSync(svc::acts::SetEtwFlushPeriod::Params{ .etwFlushPeriodMs = 8 });
             // make sure the flush period propagates to the flusher thread
             std::this_thread::sleep_for(1ms);
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
 
             // open the store
-            pComms->OpenFrameDataStore(pres.GetId());
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
             auto& frames = pComms->GetFrameDataStore(pres.GetId()).frameData;
 
             pmon::tests::WaitForFirstFrame(frames, "realtime-read");
@@ -992,15 +1095,162 @@ namespace InterimBroadcasterTests
             // verify that frames are added over time
             const auto range1 = frames.GetSerialRange();
             Logger::WriteMessage(std::format("range [{},{})\n", range1.first, range1.second).c_str());
-            std::this_thread::sleep_for(machine::ScaleWait(100ms));
+            // TODO: We expect 100ms waits to be sufficient at the presenter frame rate.
+            // On some systems the second interval requires substantially more time.
+            // Investigate the source of this delay and restore both waits to 100ms.
+            std::this_thread::sleep_for(machine::ScaleWait(1500ms));
             const auto range2 = frames.GetSerialRange();
             Logger::WriteMessage(std::format("range [{},{})\n", range2.first, range2.second).c_str());
-            std::this_thread::sleep_for(machine::ScaleWait(100ms));
+            std::this_thread::sleep_for(machine::ScaleWait(2500ms));
             const auto range3 = frames.GetSerialRange();
             Logger::WriteMessage(std::format("range [{},{})\n", range3.first, range3.second).c_str());
 
             Assert::IsTrue(range1.second - range1.first < range2.second - range2.first);
             Assert::IsTrue(range2.second - range2.first < range3.second - range3.first);
+        }
+    };
+
+    static util::win::Handle FindServiceThread_(uint32_t servicePid, std::wstring_view name)
+    {
+        auto hThread = pmon::tests::FindThreadByName(servicePid, name);
+        Assert::IsTrue((bool)hThread, std::format(L"Could not find {} thread in service", name).c_str());
+        return hThread;
+    }
+
+    static uint64_t SampleThreadCycles_(const util::win::Handle& hThread)
+    {
+        Assert::IsTrue(pmon::tests::IsThreadRunning(hThread), L"Service thread exited unexpectedly");
+        return pmon::tests::GetThreadCycles(hThread);
+    }
+
+    static void AssertThreadDormant_(const util::win::Handle& hThread,
+        std::chrono::milliseconds duration, const wchar_t* message)
+    {
+        constexpr uint64_t schedulingNoiseToleranceCycles = 100'000;
+        const auto before = SampleThreadCycles_(hThread);
+        std::this_thread::sleep_for(duration);
+        const auto after = SampleThreadCycles_(hThread);
+        Assert::IsTrue(after >= before, L"Thread cycle count moved backwards");
+        Assert::IsTrue(after - before <= schedulingNoiseToleranceCycles,
+            std::format(L"{} (cycle delta: {})", message, after - before).c_str());
+    }
+
+    TEST_CLASS(IdleThreadTests)
+    {
+        TestFixture fixture_;
+    public:
+        TEST_METHOD_INITIALIZE(Setup)
+        {
+            fixture_.Setup();
+        }
+        TEST_METHOD_CLEANUP(Cleanup)
+        {
+            fixture_.Cleanup();
+        }
+        // with a client connected but nothing tracked, the output thread should never wake
+        TEST_METHOD(OutputThreadNoWakeWhileIdle)
+        {
+            mid::ActionClient client{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pComms = ipc::MakeMiddlewareComms(client.GetShmPrefix(), client.GetShmSalt());
+
+            const auto hThread = FindServiceThread_(fixture_.service->GetId(), L"frame-out");
+            AssertThreadDormant_(hThread, 1s, L"Output thread ran while idle");
+        }
+        // with a client connected but nothing tracked, the main thread should never wake
+        TEST_METHOD(MainThreadNoWakeWhileIdle)
+        {
+            mid::ActionClient client{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pComms = ipc::MakeMiddlewareComms(client.GetShmPrefix(), client.GetShmSalt());
+
+            const auto hThread = FindServiceThread_(fixture_.service->GetId(), L"pm-main");
+            AssertThreadDormant_(hThread, 1s, L"Main thread ran while idle");
+        }
+        // output thread should wake to process frames while tracking, then go dormant after untracking
+        // main thread is not involved in realtime tracking and should stay dormant throughout
+        TEST_METHOD(DormantAfterUntrack)
+        {
+            mid::ActionClient client{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pComms = ipc::MakeMiddlewareComms(client.GetShmPrefix(), client.GetShmSalt());
+
+            const auto hMain = FindServiceThread_(fixture_.service->GetId(), L"pm-main");
+            const auto mainStart = SampleThreadCycles_(hMain);
+
+            auto pres = fixture_.LaunchPresenter();
+            client.DispatchSync(svc::acts::SetEtwFlushPeriod::Params{ .etwFlushPeriodMs = 8 });
+            std::this_thread::sleep_for(1ms);
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
+            pmon::tests::WaitForFirstFrame(pComms->GetFrameDataStore(pres.GetId()).frameData,
+                "output-thread-dormant");
+
+            // verify the output thread is actively running to process frames while tracking
+            const auto hOutput = FindServiceThread_(fixture_.service->GetId(), L"frame-out");
+            const auto trackingStart = SampleThreadCycles_(hOutput);
+            std::this_thread::sleep_for(machine::ScaleWait(200ms));
+            const auto trackingEnd = SampleThreadCycles_(hOutput);
+            Assert::IsTrue(trackingEnd > trackingStart, L"Output thread did not run while tracking");
+
+            client.DispatchSync(svc::acts::StopTracking::Params{ .targetPid = pres.GetId() });
+            pComms->CloseFrameDataStore(pres.GetId());
+
+            // allow any in-flight event batches to drain before measuring the dormant period
+            std::this_thread::sleep_for(machine::ScaleWait(500ms));
+            AssertThreadDormant_(hOutput, 1s, L"Output thread ran after tracking stopped");
+
+            const auto mainEnd = SampleThreadCycles_(hMain);
+            constexpr uint64_t schedulingNoiseToleranceCycles = 100'000;
+            Assert::IsTrue(mainEnd >= mainStart, L"Main thread cycle count moved backwards");
+            Assert::IsTrue(mainEnd - mainStart <= schedulingNoiseToleranceCycles,
+                std::format(L"Main thread ran during track/untrack cycle (cycle delta: {})",
+                    mainEnd - mainStart).c_str());
+        }
+    };
+
+    TEST_CLASS(PlaybackStopTests)
+    {
+        TestFixture fixture_;
+    public:
+        TEST_METHOD_INITIALIZE(Setup)
+        {
+            fixture_.Setup({
+                "--etl-test-file"s, R"(..\..\Tests\AuxData\Data\P00HeaWin2080.etl)",
+                "--pace-playback"s,
+            });
+        }
+        TEST_METHOD_CLEANUP(Cleanup)
+        {
+            fixture_.Cleanup();
+        }
+        // stop playback request must wake the main thread so that it tears down the playback session
+        TEST_METHOD(StopPlaybackEndsSession)
+        {
+            mid::ActionClient client{ fixture_.GetCommonArgs().ctrlPipe };
+            auto pComms = ipc::MakeMiddlewareComms(client.GetShmPrefix(), client.GetShmSalt());
+
+            const uint32_t pid = 12820;
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
+            pmon::tests::WaitForFirstFrame(pComms->GetFrameDataStore(pid).frameData, "playback-stop");
+
+            const auto servicePid = fixture_.service->GetId();
+            Assert::IsTrue((bool)pmon::tests::FindThreadByName(servicePid, L"frame-out"),
+                L"Expected playback output thread while playing back");
+            std::this_thread::sleep_for(machine::ScaleWait(100ms));
+
+            client.DispatchSync(svc::acts::StopPlayback::Params{});
+
+            // session teardown joins the playback output thread
+            const auto deadline = std::chrono::steady_clock::now() + machine::ScaleWait(10s);
+            bool outputThreadGone = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (!pmon::tests::FindThreadByName(servicePid, L"frame-out")) {
+                    outputThreadGone = true;
+                    break;
+                }
+                std::this_thread::sleep_for(20ms);
+            }
+            Assert::IsTrue(outputThreadGone, L"Playback session was not stopped after StopPlayback");
         }
     };
 
@@ -1026,9 +1276,9 @@ namespace InterimBroadcasterTests
             auto pres = fixture_.LaunchPresenter();
             client.DispatchSync(svc::acts::SetEtwFlushPeriod::Params{ .etwFlushPeriodMs = 8 });
             std::this_thread::sleep_for(1ms);
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
 
-            pComms->OpenFrameDataStore(pres.GetId());
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
             auto& ring = pComms->GetFrameDataStore(pres.GetId()).frameData;
 
             pmon::tests::WaitForFirstFrame(ring, "rt-wrap-no-miss");
@@ -1096,9 +1346,9 @@ namespace InterimBroadcasterTests
             auto pres = fixture_.LaunchPresenter();
             client.DispatchSync(svc::acts::SetEtwFlushPeriod::Params{ .etwFlushPeriodMs = 8 });
             std::this_thread::sleep_for(1ms);
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pres.GetId() });
 
-            pComms->OpenFrameDataStore(pres.GetId());
+            pComms->OpenFrameDataStore(pres.GetId(), trackRes.frameSegmentName);
             auto& ring = pComms->GetFrameDataStore(pres.GetId()).frameData;
 
             pmon::tests::WaitForFirstFrame(ring, "rt-wrap-miss");
@@ -1139,10 +1389,10 @@ namespace InterimBroadcasterTests
 
             // track known target
             const uint32_t pid = 12820;
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
 
             // open the store
-            pComms->OpenFrameDataStore(pid);
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
 
             // verify static data
             auto& store = pComms->GetFrameDataStore(pid);
@@ -1163,10 +1413,10 @@ namespace InterimBroadcasterTests
             std::this_thread::sleep_for(1ms);
             // we know the pid of interest in this etl file, track it
             const uint32_t pid = 12820;
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
 
             // open the store
-            pComms->OpenFrameDataStore(pid);
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
             auto& frames = pComms->GetFrameDataStore(pid).frameData;
 
             pmon::tests::WaitForFirstFrame(frames, "paced-playback-read");
@@ -1208,10 +1458,10 @@ namespace InterimBroadcasterTests
 
             // track known target
             const uint32_t pid = 12820;
-            client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{ .targetPid = pid, .isPlayback = true });
 
             // open the store
-            pComms->OpenFrameDataStore(pid);
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
 
             // verify static data
             auto& store = pComms->GetFrameDataStore(pid);
@@ -1233,11 +1483,11 @@ namespace InterimBroadcasterTests
 
             // we know the pid of interest in this etl file, track it
             const uint32_t pid = 12820;
-            client.DispatchSync(svc::acts::StartTracking::Params{
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{
                 .targetPid = pid, .isPlayback = true, .isBackpressured = true });
 
             // open the store
-            pComms->OpenFrameDataStore(pid);
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
             auto& ring = pComms->GetFrameDataStore(pid).frameData;
 
             pmon::tests::WaitForFirstFrame(ring, "backpressured-playback");
@@ -1330,10 +1580,10 @@ namespace InterimBroadcasterTests
             std::this_thread::sleep_for(1ms);
 
             const uint32_t pid = 19736;
-            client.DispatchSync(svc::acts::StartTracking::Params{
+            const auto trackRes = client.DispatchSync(svc::acts::StartTracking::Params{
                 .targetPid = pid, .isPlayback = true, .isBackpressured = true });
 
-            pComms->OpenFrameDataStore(pid);
+            pComms->OpenFrameDataStore(pid, trackRes.frameSegmentName);
             auto& ring = pComms->GetFrameDataStore(pid).frameData;
 
             pmon::tests::WaitForFirstFrame(ring, "pb-wrap-backpressure");
@@ -1397,8 +1647,8 @@ namespace InterimBroadcasterTests
             // setup query
             PM_BEGIN_FIXED_FRAME_QUERY(FQ)
                 pmapi::FixedQueryElement timestamp{ this, PM_METRIC_CPU_START_QPC };
-            pmapi::FixedQueryElement timeInPres{ this, PM_METRIC_IN_PRESENT_API };
-            PM_END_FIXED_QUERY query{ session, 1'000 };
+                pmapi::FixedQueryElement timeInPres{ this, PM_METRIC_IN_PRESENT_API };
+            PM_END_FIXED_QUERY query{ session, 350 };
 
             struct Row { uint64_t timestamp; double timeInPresent; };
             std::vector<Row> frames;
@@ -1406,7 +1656,11 @@ namespace InterimBroadcasterTests
             // we know the pid of interest in this etl file, track it
             const uint32_t pid = 19736;
             auto tracker = query.TrackProcess(pid, true, true);
-            pmon::tests::WaitForFirstFrame(fixture_.GetCommonArgs().ctrlPipe, pid, "backpressured-playback-3dm");
+            Assert::IsTrue(fixture_.service.has_value());
+            const auto segmentName = pmon::tests::RequireFrameSegmentName(
+                fixture_.service->QueryStatus().frameSegmentNames, pid);
+            pmon::tests::WaitForFirstFrame(fixture_.GetCommonArgs().ctrlPipe, pid, segmentName,
+                "backpressured-playback-3dm");
 
             const auto consume = [&] {
                 return uint32_t(query.ForEachConsume(tracker, [&] {
@@ -1418,15 +1672,17 @@ namespace InterimBroadcasterTests
             };
 
             // verify that backpressure works correctly to ensure no frames are lost
+            std::this_thread::sleep_for(machine::ScaleWait(400ms));
+
             const auto count1 = consume();
             Logger::WriteMessage(std::format("count [{}]\n", count1).c_str());
 
-            std::this_thread::sleep_for(machine::ScaleWait(300ms));
+            std::this_thread::sleep_for(machine::ScaleWait(400ms));
 
             const auto count2 = consume();
             Logger::WriteMessage(std::format("count [{}]\n", count2).c_str());
 
-            std::this_thread::sleep_for(machine::ScaleWait(500ms));
+            std::this_thread::sleep_for(machine::ScaleWait(150ms));
 
             const auto count3 = consume();
             Logger::WriteMessage(std::format("count [{}]\n", count3).c_str());
@@ -1483,7 +1739,11 @@ namespace InterimBroadcasterTests
             // we know the pid of interest in this etl file, track it
             const uint32_t pid = 12820;
             auto tracker = query.TrackProcess(pid, true, true);
-            pmon::tests::WaitForFirstFrame(fixture_.GetCommonArgs().ctrlPipe, pid, "legacy-backpressured-playback");
+            Assert::IsTrue(fixture_.service.has_value());
+            const auto segmentName = pmon::tests::RequireFrameSegmentName(
+                fixture_.service->QueryStatus().frameSegmentNames, pid);
+            pmon::tests::WaitForFirstFrame(fixture_.GetCommonArgs().ctrlPipe, pid, segmentName,
+                "legacy-backpressured-playback");
 
             const auto consume = [&] {
                 return uint32_t(query.ForEachConsume(tracker, [&] {

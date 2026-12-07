@@ -19,6 +19,7 @@
 
 #include "../CommonUtilities/log/GlogShim.h"
 #include "testing/TestControl.h"
+#include "../Interprocess/source/act/ActionServerShutdown.h"
 
 
 using namespace std::literals;
@@ -185,6 +186,7 @@ void TelemetryThreadEntry_(Service* const srv, PresentMon* const pm, ipc::Servic
 void PresentMonMainThread(Service* const pSvc)
 {
     assert(pSvc);
+    util::log::IdentificationTable::AddThisThread("pm-main");
 
     // these thread containers need to be created outside of the try scope
     // so that if an exception happens, it won't block during unwinding,
@@ -257,7 +259,8 @@ void PresentMonMainThread(Service* const pSvc)
         PresentMon pm{ frameBroadcaster, !opt.etlTestFile };
 
         // Start named pipe action RPC server (active threaded)
-        auto pActionServer = std::make_unique<ActionServer>(pSvc, &pm, opt.controlPipe.AsOptional());
+        auto pActionServer = std::make_unique<ActionServer>(pSvc, &pm, opt.controlPipe.AsOptional(),
+            opt.controlPipeAllowAuClients);
 
         try {
             telemetryThread = std::jthread{ TelemetryThreadEntry_, pSvc, &pm, pComms.get() };
@@ -272,16 +275,22 @@ void PresentMonMainThread(Service* const pSvc)
         // communication controller for testing purposes
         std::unique_ptr<pmon::svc::testing::TestControlModule> pTcm;
         if (opt.enableTestControl) {
-            pTcm = std::make_unique<pmon::svc::testing::TestControlModule>(&pm, pSvc);
+            pTcm = std::make_unique<pmon::svc::testing::TestControlModule>(&pm, pSvc, pActionServer.get());
         }
 
-        // periodically check trace sessions while waiting for service stop event
-        while (!util::win::WaitAnyEventFor(250ms, pSvc->GetServiceStopHandle())) {
+        // check trace sessions on request while waiting for service stop event
+        while (util::win::WaitAnyEvent(pSvc->GetServiceStopHandle(), pm.GetCheckTraceSessionsHandle()) == 1) {
             pm.CheckTraceSessions();
         }
 
-        // Stop the PresentMon sessions
-        pm.StopTraceSessions();
+        // Drain the action server while PresentMon, ETW, and the broadcaster are still alive.
+        // StopTraceSessions runs only after the runner has been joined.
+        pTcm.reset();
+        pmon::ipc::act::JoinActionServerThenStopTraces(*pActionServer, [] {}, [&] {
+            pActionServer.reset();
+        }, [&] {
+            pm.StopTraceSessions();
+        });
         // wait for the telemetry threads to exit
         if (telemetryThread.joinable()) {
             telemetryThread.join();
