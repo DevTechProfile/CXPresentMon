@@ -1109,6 +1109,71 @@ TEST_CLASS(ComputeMetricsForPresentTests)
                 Assert::IsTrue(HasMetricValue(rows[r].computed.metrics.msAnimationError));
             }
         }
+
+        // Eight application frames 500 ticks apart, all with PC latency data but frame
+        // noSimStartFrame; frame gapFrame and the ones after it come 10 s later.
+        static std::vector<ProcessPresentRow> RunFramesAroundGap(
+            const QpcConverter& qpc, uint64_t noSimStartFrame, uint64_t gapFrame)
+        {
+            constexpr uint64_t gapTicks = 100'000'000;
+            UnifiedSwapChain swapChain{};
+            Bootstrap(qpc, swapChain);
+
+            std::vector<ProcessPresentRow> rows;
+            for (uint64_t i = 0; i < 8; ++i) {
+                const uint64_t shift = i >= gapFrame ? gapTicks : 0;
+                auto out = swapChain.ProcessPresent(qpc, MakeAppPresent(
+                    10'000 + i * 500 + shift,
+                    20'000 + i * 500 + shift,
+                    i == noSimStartFrame ? 0 : 9'000 + i * 500 + shift));
+                rows.insert(rows.end(), out.begin(), out.end());
+            }
+            return rows;
+        }
+
+        // Rows of RunFramesAroundGap with frame 4 without PC latency data: the timeline
+        // starts at row 0 and again at row 5, row 4 has no animation error, and every
+        // other row is on time. The last frame still waits for its display lookahead.
+        static void AssertTimelineRestartsAroundGap(
+            const std::vector<ProcessPresentRow>& rows, uint64_t gapFrame)
+        {
+            Assert::AreEqual((size_t)7, rows.size());
+            for (size_t r = 0; r < rows.size(); ++r) {
+                const auto& metrics = rows[r].computed.metrics;
+                const uint64_t shift = r >= gapFrame ? 100'000'000 : 0;
+                Assert::AreEqual(20'000 + r * 500 + shift, metrics.screenTimeQpc);
+                if (r == 0 || r == 4 || r == 5) {
+                    Assert::IsFalse(HasMetricValue(metrics.msAnimationError));
+                }
+                else {
+                    Assert::IsTrue(HasMetricValue(metrics.msAnimationError));
+                    AssertAreEqualWithinTolerance(0.0, metrics.msAnimationError, 0.0001);
+                }
+            }
+            AssertAreEqualWithinTolerance(0.0, rows[5].computed.metrics.msAnimationTime, 0.0001);
+            AssertAreEqualWithinTolerance(0.05, rows[6].computed.metrics.msAnimationTime, 0.0001);
+        }
+
+        TEST_METHOD(PcLatency_FrameWithoutSimStartAfterGap_StartsNewTimeline)
+        {
+            // An application frame without PC latency data displayed seconds after the
+            // timeline's last frame is not frame generation (a terminal that presents now
+            // and then): it is not held but starts a CPU start timeline, and the next real
+            // frame switches back. Held, the next real frame spread the 10 s gap over both
+            // frames and gave animation errors of -5 s and +5 s.
+            QpcConverter qpc(10'000'000, 0);
+            AssertTimelineRestartsAroundGap(RunFramesAroundGap(qpc, 4, 4), 4);
+        }
+
+        TEST_METHOD(PcLatency_HeldFrameBeforeGap_RestartsTimeline)
+        {
+            // A frame without PC latency data right after a real frame is held, but the next
+            // real frame comes 10 s later: it does not resolve the held frame across the gap
+            // (animation errors of +5 s and -5 s). The held frame is released without
+            // animation metrics and the timeline restarts at the real frame.
+            QpcConverter qpc(10'000'000, 0);
+            AssertTimelineRestartsAroundGap(RunFramesAroundGap(qpc, 4, 5), 5);
+        }
     };
 
     TEST_CLASS(DisplayedDroppedDisplayedSequenceTests)

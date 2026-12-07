@@ -86,6 +86,17 @@ namespace pmon::util::metrics
     {
         return hasCurrentAnchor_ && SourcePriority_(anchor.source) < SourcePriority_(currentAnchor_.source);
     }
+    uint64_t AnimationErrorTracker::GetCurrentAnchorScreenTime() const
+    {
+        return hasCurrentAnchor_ ? currentAnchor_.screenTime : 0;
+    }
+    AnimationDisplayContext AnimationErrorTracker::RestartTimelineAtAnchor(const AppAnchor& anchor)
+    {
+        if (anchor.simStartTime == 0) {
+            return AnimationDisplayContext{};
+        }
+        return StartTransitionTimelineAndBuildOriginContext_(anchor);
+    }
     AnimationDisplayContext AnimationErrorTracker::StartTransitionTimelineAndBuildOriginContext_(
         const AppAnchor& anchor)
     {

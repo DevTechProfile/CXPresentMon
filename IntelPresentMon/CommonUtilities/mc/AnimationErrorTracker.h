@@ -33,6 +33,12 @@ namespace pmon::util::metrics
         // current timeline's (CpuStart < PCLatency < AppProvider, the order in which
         // ResolveAppAnchor prefers them).
         bool IsLowerPrioritySource(const AppAnchor& anchor) const;
+        // Display time of the anchor the current timeline last advanced to, 0 without one.
+        uint64_t GetCurrentAnchorScreenTime() const;
+        // Start a new timeline at anchor whether or not its source changed, and return the
+        // context of its origin row. Without a simulation start the timeline is kept and
+        // the row has no animation metrics.
+        AnimationDisplayContext RestartTimelineAtAnchor(const AppAnchor& anchor);
         // Resolve animation contexts for intervalRows and advance the current
         // timeline anchor according to same-source, transition, and invalid-interval
         // rules.

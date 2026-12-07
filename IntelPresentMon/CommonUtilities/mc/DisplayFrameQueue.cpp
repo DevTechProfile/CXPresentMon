@@ -350,9 +350,14 @@ namespace pmon::util::metrics
         // every frame, and each switch started a new timeline without animation metrics.
         // Hold such an anchor in the open interval like a generated row; the next anchor
         // of the timeline's source resolves it. A longer run of them is a real change of
-        // source and goes through the transition below.
+        // source and goes through the transition below, and so is one displayed long after
+        // the timeline's current anchor: frame generation does not span such a gap (an
+        // application that presents now and then, like a terminal, does).
+        const bool withinHeldAnchorSpan = qpc.DeltaUnsignedMilliSeconds(
+            animation.GetCurrentAnchorScreenTime(), anchor.screenTime) <= kMaxHeldLowerSourceAnchorSpanMs_;
         if (animation.IsLowerPrioritySource(anchor) &&
-            heldLowerSourceAnchors_ < kMaxHeldLowerSourceAnchors_) {
+            heldLowerSourceAnchors_ < kMaxHeldLowerSourceAnchors_ &&
+            withinHeldAnchorSpan) {
             ++heldLowerSourceAnchors_;
             const auto role = ComputeStateUpdateRole_(row);
             const bool displayTimingComplete = DisplayTimingComplete_(row);
@@ -360,10 +365,14 @@ namespace pmon::util::metrics
                 PendingRow{ std::move(row), /*animationComplete*/ false, displayTimingComplete, role });
             return;
         }
+        // Held anchors are not resolved across a gap either: the interval would spread it
+        // evenly over their simulation steps and give animation errors of seconds. They
+        // are released without animation metrics and the timeline restarts here, as at a
+        // change of source.
+        const bool restartAfterHeldAnchors = heldLowerSourceAnchors_ > 0 && !withinHeldAnchorSpan;
         heldLowerSourceAnchors_ = 0;
-        if (animation.IsSourceTransition(anchor)) {
+        if (restartAfterHeldAnchors || animation.IsSourceTransition(anchor)) {
             PublishSourceTransition_(
-                qpc,
                 std::move(row),
                 animation,
                 chain,
@@ -463,7 +472,6 @@ namespace pmon::util::metrics
     }
 
     void DisplayFrameQueue::PublishSourceTransition_(
-        const QpcConverter& qpc,
         ReadyDisplayRow transitionAppRow,
         AnimationErrorTracker& animation,
         const SwapChainCoreState& chain,
@@ -486,14 +494,13 @@ namespace pmon::util::metrics
             transitionAppRow.present,
             transitionAppRow.displayIndex,
             ingestPreviousPresent);
-        std::vector<ReadyDisplayRow> transitionInterval;
-        transitionInterval.push_back(std::move(transitionAppRow));
-        const auto contexts = animation.ResolveIntervalAndAdvanceAnchor(qpc, anchor, transitionInterval);
-        transitionInterval[0].animation = contexts[0];
-        const auto role = ComputeStateUpdateRole_(transitionInterval[0]);
-        const bool displayTimingComplete = DisplayTimingComplete_(transitionInterval[0]);
+        // A new timeline starts here also when the source did not change, after held
+        // anchors across a gap (see IngestAppAnchorDisplayInstance_).
+        transitionAppRow.animation = animation.RestartTimelineAtAnchor(anchor);
+        const auto role = ComputeStateUpdateRole_(transitionAppRow);
+        const bool displayTimingComplete = DisplayTimingComplete_(transitionAppRow);
         PendingRow pendingOrigin{
-            std::move(transitionInterval[0]), /*animationComplete*/ true, displayTimingComplete, role };
+            std::move(transitionAppRow), /*animationComplete*/ true, displayTimingComplete, role };
         if (pendingOrigin.displayTimingComplete) {
             Release_(std::move(pendingOrigin), ready);
         }

@@ -117,7 +117,6 @@ namespace pmon::util::metrics
             std::vector<PendingRow> intervalRows,
             std::vector<ReadyDisplayRow>& ready);
         void PublishSourceTransition_(
-            const QpcConverter& qpc,
             ReadyDisplayRow transitionAppRow,
             AnimationErrorTracker& animation,
             const SwapChainCoreState& chain,
@@ -134,8 +133,11 @@ namespace pmon::util::metrics
         // App anchors in a row whose simulation start source ranks below the timeline's,
         // held in openTimelineRows_ like generated rows (frame generation that does not
         // type its frames). More than kMaxHeldLowerSourceAnchors_ of them in a row are a
-        // real change of source.
+        // real change of source, and so is one displayed more than
+        // kMaxHeldLowerSourceAnchorSpanMs_ after the timeline's current anchor. Held
+        // anchors are resolved only by an anchor within that span as well.
         static constexpr size_t kMaxHeldLowerSourceAnchors_ = 8;
+        static constexpr double kMaxHeldLowerSourceAnchorSpanMs_ = 250.0;
         size_t heldLowerSourceAnchors_ = 0;
         // Rows after an app anchor, in ingest order, until the next app anchor closes
         // the interval. Only displayed rows participate in animation resolution.
