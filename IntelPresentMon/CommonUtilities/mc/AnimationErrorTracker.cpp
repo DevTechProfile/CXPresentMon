@@ -45,6 +45,15 @@ namespace pmon::util::metrics
             }
             return 0;
         }
+
+        int SourcePriority_(AnimationErrorSource source)
+        {
+            switch (source) {
+            case AnimationErrorSource::AppProvider: return 2;
+            case AnimationErrorSource::PCLatency:   return 1;
+            default:                                return 0;
+            }
+        }
     }
 
     bool AnimationErrorTracker::HasTimelineAnchor() const
@@ -72,6 +81,10 @@ namespace pmon::util::metrics
     bool AnimationErrorTracker::IsSourceTransition(const AppAnchor& anchor) const
     {
         return hasCurrentAnchor_ && currentAnchor_.source != anchor.source;
+    }
+    bool AnimationErrorTracker::IsLowerPrioritySource(const AppAnchor& anchor) const
+    {
+        return hasCurrentAnchor_ && SourcePriority_(anchor.source) < SourcePriority_(currentAnchor_.source);
     }
     AnimationDisplayContext AnimationErrorTracker::StartTransitionTimelineAndBuildOriginContext_(
         const AppAnchor& anchor)

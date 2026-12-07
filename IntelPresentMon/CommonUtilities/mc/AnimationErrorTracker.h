@@ -29,6 +29,10 @@ namespace pmon::util::metrics
         // has been published.
         void SetCurrentAnchorAnimationTimeMs(double publishedAnimationTimeMs);
         bool IsSourceTransition(const AppAnchor& anchor) const;
+        // Whether anchor takes its simulation start from a source that ranks below the
+        // current timeline's (CpuStart < PCLatency < AppProvider, the order in which
+        // ResolveAppAnchor prefers them).
+        bool IsLowerPrioritySource(const AppAnchor& anchor) const;
         // Resolve animation contexts for intervalRows and advance the current
         // timeline anchor according to same-source, transition, and invalid-interval
         // rules.

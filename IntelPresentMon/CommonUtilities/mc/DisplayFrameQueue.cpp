@@ -89,6 +89,7 @@ namespace pmon::util::metrics
         lastAcceptedPresentStartTime_ = 0;
         lastAcceptedFlipDelay_ = 0;
         hasObservedAppAnchor_ = false;
+        heldLowerSourceAnchors_ = 0;
         openTimelineRows_.clear();
         closedIntervalAwaitingDisplayLookahead_.clear();
         preFirstAppAnchorRowsAwaitingDisplayLookahead_.clear();
@@ -342,6 +343,24 @@ namespace pmon::util::metrics
             openTimelineRows_.clear();
             return;
         }
+        // Frame generation that does not type its frames (DLSS-G through Streamline, for
+        // example) presents its generated frames as application frames. They carry no PC
+        // latency or app provider simulation start, so they resolve to a lower source than
+        // the real frames around them. Treated as anchors, they switched the source on
+        // every frame, and each switch started a new timeline without animation metrics.
+        // Hold such an anchor in the open interval like a generated row; the next anchor
+        // of the timeline's source resolves it. A longer run of them is a real change of
+        // source and goes through the transition below.
+        if (animation.IsLowerPrioritySource(anchor) &&
+            heldLowerSourceAnchors_ < kMaxHeldLowerSourceAnchors_) {
+            ++heldLowerSourceAnchors_;
+            const auto role = ComputeStateUpdateRole_(row);
+            const bool displayTimingComplete = DisplayTimingComplete_(row);
+            openTimelineRows_.push_back(
+                PendingRow{ std::move(row), /*animationComplete*/ false, displayTimingComplete, role });
+            return;
+        }
+        heldLowerSourceAnchors_ = 0;
         if (animation.IsSourceTransition(anchor)) {
             PublishSourceTransition_(
                 qpc,
