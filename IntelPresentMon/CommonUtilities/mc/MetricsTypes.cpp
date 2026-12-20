@@ -51,6 +51,7 @@ namespace pmon::util::metrics {
 
         frame.pclSimStartTime = p.PclSimStartTime;
         frame.pclInputPingTime = p.PclInputPingTime;
+        frame.pclMarkers = p.PclMarkers;
         frame.flipDelay = p.FlipDelay;
         frame.flipToken = p.FlipToken;
 

@@ -300,7 +300,8 @@ void PrintUsage()
         LR"(--track_hw_measurements)", LR"(Tracks HW-measured latency and/or power data coming from a LMT and/or PCAT device.)",
         LR"(--track_app_timing)", LR"(Track app times for each displayed frame; requires application and/or driver instrumentation using Intel-PresentMon provider.)",
         LR"(--track_hybrid_present)", LR"(Tracks if the present is a hybrid present and is performing a cross adapter copy.)",
-        LR"(--track_pc_latency)", LR"(Track app timines for each displayed frame; requires application instrumentation using PC Latency events.)",
+        LR"(--track_pc_latency)", LR"(Track app timings for each displayed frame; requires application instrumentation using PC Latency events.)",
+        LR"(--write_pcl_markers)", LR"(Append PCL marker QPC timestamps and Frame Warp detection to CSV. Enables --track_pc_latency and --write_frame_id.)",
         LR"(--set_circular_buffer_size)", LR"(Overide the default present event circular buffer size of 2048. Must be a power of 2.)",
     };
 
@@ -411,6 +412,8 @@ bool ParseCommandLine(int argc, wchar_t** argv)
     args->mStopExistingSession = false;
     args->mWriteDisplayMetadata = false;
     args->mWriteFrameId = false;
+    args->mTrackPcLatency = false;
+    args->mWritePclMarkers = false;
     args->mWriteDisplayTime = false;
     args->mDisableOfflineBackpressure = false;
     args->mTrackEtwStatus = false;
@@ -480,6 +483,7 @@ bool ParseCommandLine(int argc, wchar_t** argv)
         #if PRESENTMON_ENABLE_DEBUG_TRACE
         else if (ParseArg(argv[i], L"debug_verbose_trace")) { verboseTrace = true; continue; }
         #endif
+        else if (ParseArg(argv[i], L"write_pcl_markers")) { args->mWritePclMarkers = true; continue; }
         else if (ParseArg(argv[i], L"write_frame_id")) { args->mWriteFrameId = true; continue; }
         else if (ParseArg(argv[i], L"write_display_time")) { args->mWriteDisplayTime = true; continue; }
         else if (ParseArg(argv[i], L"disable_offline_backpressure")) { args->mDisableOfflineBackpressure = true; continue; }
@@ -598,6 +602,17 @@ bool ParseCommandLine(int argc, wchar_t** argv)
     if (args->mUseV1Metrics && args->mWriteDisplayMetadata) {
         PrintWarning(L"warning: ignoring --write_display_metadata due to --v1_metrics.\n");
         args->mWriteDisplayMetadata = false;
+    }
+
+    if (args->mWritePclMarkers) {
+        if (args->mUseV1Metrics || csvOutputNone) {
+            PrintWarning(L"warning: ignoring --write_pcl_markers due to %ls.\n",
+                args->mUseV1Metrics ? L"--v1_metrics" : L"--no_csv");
+            args->mWritePclMarkers = false;
+        } else {
+            args->mTrackPcLatency = true;
+            args->mWriteFrameId = true;
+        }
     }
 
     // Enable verbose trace if requested, and disable Full or Simple console output

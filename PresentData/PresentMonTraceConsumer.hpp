@@ -26,6 +26,7 @@
 #include <functional>
 
 #include "Debug.hpp"
+#include "ETW/Nvidia_PCL.h"
 #include "GpuTrace.hpp"
 #include "InterPresentActivity.hpp"
 #include "TraceConsumer.hpp"
@@ -159,6 +160,8 @@ struct AppTimingData {
     uint64_t PclInputPingTime = 0;
     uint64_t PclInputReceivedTime = 0;
     uint64_t PclOutOfBandPresentStartTime = 0;
+    uint64_t LastPclMarkerTime = 0;
+    Nvidia_PCL::MarkerTiming PclMarkers;
     bool AssignedToPresent = false;
     bool PresentCompleted = false;
 };
@@ -206,6 +209,7 @@ struct PresentEvent {
     uint64_t AppPresentEndTime;         // QPC value of app present end time provided by Intel App Provider
     std::pair<uint64_t, InputDeviceType> AppInputSample;    // QPC value of app input data provided by Intel App Provider
     uint32_t PclFrameId = 0;
+    Nvidia_PCL::MarkerTiming PclMarkers;
     uint64_t PclSimStartTime = 0;
     uint64_t PclSimEndTime = 0;
     uint64_t PclRenderSubmitStartTime = 0;
@@ -555,8 +559,11 @@ struct PMTraceConsumer
     std::unordered_map<std::pair<uint32_t, uint32_t>,
         AppTimingData,
         PairHash<uint32_t, uint32_t>>                           mPclTimingDataByPclFrameId;             // PCL frame id -> PCLTimingData
-    std::unordered_map<uint32_t, uint64_t>                      mLatestPingTimestampByProcessId;        // ProcessId -> Latest Ping Timestamp
-    bool mUsingOutOfBoundPresentStart = false;
+    struct PclProcessState {
+        uint64_t LatestPing = 0;
+        bool UsesOutOfBandPresentStart = false;
+    };
+    std::unordered_map<uint32_t, PclProcessState> mPclProcessState;
 
     // mGpuTrace tracks work executed on the GPU.
     GpuTrace mGpuTrace;
@@ -624,6 +631,7 @@ struct PMTraceConsumer
     void HandleNvidiaDisplayDriverEvent(EVENT_RECORD* pEventRecord);
     void HandleTraceLoggingEvent(EVENT_RECORD* pEventRecord);
     void HandlePclEvent(EVENT_RECORD* pEventRecord);
+    void HandlePclMarker(uint32_t processId, uint32_t frameId, Nvidia_PCL::PCLMarker marker, uint64_t timestamp);
 
     void HandleWin7DxgkBlt(EVENT_RECORD* pEventRecord);
     void HandleWin7DxgkFlip(EVENT_RECORD* pEventRecord);

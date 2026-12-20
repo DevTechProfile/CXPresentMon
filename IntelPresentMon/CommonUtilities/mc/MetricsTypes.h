@@ -9,6 +9,7 @@
 #include <array>
 #include "../cnr/FixedVector.h"
 #include <PresentData/PresentEventEnums.hpp>
+#include <PresentData/ETW/Nvidia_PCL.h>
 #include <PresentData/InterPresentActivity.hpp>
 
 // Forward declarations for external types
@@ -83,6 +84,7 @@ namespace pmon::util::metrics {
         // PC Latency data
         uint64_t pclSimStartTime = 0;
         uint64_t pclInputPingTime = 0;
+        Nvidia_PCL::MarkerTiming pclMarkers;
         uint64_t flipDelay = 0;
         uint32_t flipToken = 0;
 

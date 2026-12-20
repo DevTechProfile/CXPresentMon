@@ -16,7 +16,6 @@
 #include "ETW/Microsoft_Windows_EventMetadata.h"
 #include "ETW/Microsoft_Windows_Kernel_Process.h"
 #include "ETW/Microsoft_Windows_Win32k.h"
-#include "ETW/Nvidia_PCL.h"
 
 #include <algorithm>
 #include <assert.h>
@@ -2387,25 +2386,29 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
     // it.  It uses the timing data of that application frame but must not assign it, otherwise
     // the application frame finds no timing data of its own.
     if (mTrackPcLatency) {
+        auto state = mPclProcessState.find(p->ProcessId);
+        bool useOutOfBand = state != mPclProcessState.end() && state->second.UsesOutOfBandPresentStart;
+        auto selectPclStart = [useOutOfBand](const AppTimingData& data) {
+            // A warp can issue its own present without an ordinary PCL PresentStart.
+            if (data.PclMarkers.LateWarpPresentStart != 0) {
+                return data.PclMarkers.LateWarpPresentStart;
+            }
+            return useOutOfBand ? data.PclOutOfBandPresentStartTime : data.PclPresentStartTime;
+        };
         auto* pclTimingData = ExtractAppTimingData(
             mPclTimingDataByPclFrameId,
             p->ProcessId,
             0,
             p->PresentStartTime,
             p->PresentStartTime + p->TimeInPresent,
-            [this](const AppTimingData& d) {
-                if (mUsingOutOfBoundPresentStart) {
-                    return d.PclOutOfBandPresentStartTime;
-                }
-                else {
-                    return d.PclPresentStartTime;
-                }
-            },
+            selectPclStart,
             true,
             !IsRuntimeGeneratedPresent(p));
         if (pclTimingData) {
             if (p->ProcessId == pclTimingData->ProcessId) {
                 p->PclFrameId = pclTimingData->FrameId;
+                p->PclMarkers = pclTimingData->PclMarkers;
+                p->PclMarkers.MatchedPresentStart = selectPclStart(*pclTimingData);
                 p->PclSimStartTime = pclTimingData->PclSimStartTime;
                 p->PclSimEndTime = pclTimingData->PclSimEndTime;
                 p->PclRenderSubmitStartTime = pclTimingData->PclRenderSubmitStartTime;
@@ -2599,12 +2602,11 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
                 // 2. Remove if timestamp is too old (stale data - assigned or not)
                 bool shouldRemove = false;
 
-                // Get the best available timestamp for this entry
-                uint64_t timingValue = mUsingOutOfBoundPresentStart
-                    ? it->second.PclOutOfBandPresentStartTime
-                    : it->second.PclPresentStartTime;
+                // Marker-only records can lack both the simulation and present timestamps.
+                uint64_t timingValue = it->second.LastPclMarkerTime;
                 if (timingValue == 0) {
-                    timingValue = it->second.PclSimStartTime;
+                    timingValue = std::max({ it->second.PclOutOfBandPresentStartTime,
+                        it->second.PclPresentStartTime, it->second.PclSimStartTime });
                 }
 
                 if (pclFrameId != 0 && it->second.AssignedToPresent &&
@@ -2659,6 +2661,7 @@ bool PMTraceConsumer::IsStaleAppTimingData(AppTimingData const& data, uint64_t n
         data.PclInputPingTime,
         data.PclInputReceivedTime,
         data.PclOutOfBandPresentStartTime,
+        data.LastPclMarkerTime,
     });
 
     return latest != 0 && now > latest && now - latest > 4 * mDeferralTimeLimit;
@@ -3004,7 +3007,7 @@ void PMTraceConsumer::HandleProcessEvent(EVENT_RECORD* pEventRecord)
                 std::erase_if(mPclTimingDataByPclFrameId, [&event](const auto& p) {
                     return p.first.second == event.ProcessId;
                 });
-                mLatestPingTimestampByProcessId.erase(event.ProcessId);
+                mPclProcessState.erase(event.ProcessId);
             }
             // Clean up App Timing data as well...
             if (mTrackAppTiming) {
@@ -3048,7 +3051,7 @@ void PMTraceConsumer::HandleProcessEvent(EVENT_RECORD* pEventRecord)
                 std::erase_if(mPclTimingDataByPclFrameId, [&event](const auto& p) {
                     return p.first.second == event.ProcessId;
                 });
-                mLatestPingTimestampByProcessId.erase(event.ProcessId);
+                mPclProcessState.erase(event.ProcessId);
             }
             if (mTrackAppTiming) {
                 std::erase_if(mAppTimingDataByAppFrameId, [&event](const auto& p) {
@@ -3429,6 +3432,60 @@ void PMTraceConsumer::HandleTraceLoggingEvent(EVENT_RECORD* pEventRecord)
     }
 }
 
+void PMTraceConsumer::HandlePclMarker(uint32_t processId, uint32_t frameId, Nvidia_PCL::PCLMarker marker, uint64_t timestamp)
+{
+    using Nvidia_PCL::PCLMarker;
+
+    // Do not create frame records for unknown/deprecated markers.
+    if (marker > PCLMarker::PresentEnd && marker != PCLMarker::PCLLatencyPing &&
+        marker != PCLMarker::OutOfBandPresentStart &&
+        (marker < PCLMarker::ControllerInputSample || marker > PCLMarker::NumPresentsInBatch)) {
+        return;
+    }
+
+    auto& data = mPclTimingDataByPclFrameId[{ frameId, processId }];
+    data.ProcessId = processId;
+    data.FrameId = frameId;
+    data.LastPclMarkerTime = timestamp;
+    auto& markers = data.PclMarkers;
+
+    switch (marker) {
+    case PCLMarker::SimulationStart: data.PclSimStartTime = timestamp; break;
+    case PCLMarker::SimulationEnd: data.PclSimEndTime = timestamp; break;
+    case PCLMarker::RenderSubmitStart: data.PclRenderSubmitStartTime = timestamp; break;
+    case PCLMarker::RenderSubmitEnd: data.PclRenderSubmitEndTime = timestamp; break;
+    case PCLMarker::PresentStart: data.PclPresentStartTime = timestamp; break;
+    case PCLMarker::PresentEnd: data.PclPresentEndTime = timestamp; break;
+    case PCLMarker::PCLLatencyPing: {
+        auto& ping = mPclProcessState[processId].LatestPing;
+        data.PclInputReceivedTime = timestamp;
+        data.PclInputPingTime = ping;
+        ping = 0;
+        break;
+    }
+    case PCLMarker::OutOfBandPresentStart:
+        mPclProcessState[processId].UsesOutOfBandPresentStart = true;
+        if (data.PclOutOfBandPresentStartTime == 0) {
+            data.PclOutOfBandPresentStartTime = timestamp;
+        }
+        break;
+    case PCLMarker::ControllerInputSample: markers.ControllerInputSample = timestamp; break;
+    case PCLMarker::DeltaTCalculation: markers.DeltaTCalculation = timestamp; break;
+    case PCLMarker::LateWarpPresentStart:
+        if (markers.LateWarpPresentStart == 0) {
+            markers.LateWarpPresentStart = timestamp;
+        }
+        break;
+    case PCLMarker::LateWarpPresentEnd: markers.LateWarpPresentEnd = timestamp; break;
+    case PCLMarker::CameraConstructed: markers.CameraConstructed = timestamp; break;
+    case PCLMarker::LateWarpRenderSubmitStart: markers.LateWarpRenderSubmitStart = timestamp; break;
+    case PCLMarker::LateWarpRenderSubmitEnd: markers.LateWarpRenderSubmitEnd = timestamp; break;
+    case PCLMarker::VendorInternalAsyncPresentStart: markers.VendorInternalAsyncPresentStart = timestamp; break;
+    case PCLMarker::VendorInternalAsyncPresentEnd: markers.VendorInternalAsyncPresentEnd = timestamp; break;
+    case PCLMarker::NumPresentsInBatch: markers.NumPresentsInBatch = timestamp; break;
+    }
+}
+
 void PMTraceConsumer::HandlePclEvent(EVENT_RECORD* pEventRecord)
 {
     try {
@@ -3452,158 +3509,13 @@ void PMTraceConsumer::HandlePclEvent(EVENT_RECORD* pEventRecord)
                      eventName.value() == L"ReflexStatsEvent") {
                 auto marker = (Nvidia_PCL::PCLMarker)mTraceLoggingDecoder.GetNumericPropertyValue<uint32_t>(L"Marker");
                 auto frameId = (uint32_t)mTraceLoggingDecoder.GetNumericPropertyValue<uint64_t>(L"FrameID");
-                switch (marker) {
-                case Nvidia_PCL::PCLMarker::SimulationStart: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclSimStartTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclSimStartTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::SimulationEnd: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclSimEndTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclSimEndTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::RenderSubmitStart: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclRenderSubmitStartTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclRenderSubmitStartTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::RenderSubmitEnd: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclRenderSubmitEndTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclRenderSubmitEndTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::PresentStart: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclPresentStartTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclPresentStartTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::PresentEnd: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclPresentEndTime = timestamp;
-                    } else {
-                        AppTimingData data;
-                        data.PclPresentEndTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::PCLLatencyPing: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    auto key = std::make_pair(frameId, processId);
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        ij->second.PclInputReceivedTime = timestamp;
-                        ij->second.PclInputPingTime = mLatestPingTimestampByProcessId[processId];
-                        if (mLatestPingTimestampByProcessId[processId] != 0) {
-                            ij->second.PclInputPingTime = mLatestPingTimestampByProcessId[processId];
-                            mLatestPingTimestampByProcessId[processId] = 0;
-                        }
-                    } else {
-                        AppTimingData data;
-                        data.PclInputReceivedTime = timestamp;
-                        if (mLatestPingTimestampByProcessId[processId] != 0) {
-                            data.PclInputPingTime = mLatestPingTimestampByProcessId[processId];
-                            mLatestPingTimestampByProcessId[processId] = 0;
-                        }
-                        data.ProcessId = processId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-                }
-                break;
-                case Nvidia_PCL::PCLMarker::OutOfBandPresentStart: {
-                    auto processId = pEventRecord->EventHeader.ProcessId;
-                    auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                    // If we receive an out of band present start, we will use it
-                    // to attach the pcl timing data to the present
-                    mUsingOutOfBoundPresentStart = true;
-                    auto key = std::make_pair(frameId, processId);
-                    // We do not track the out of band present in the same way as the other markers.
-                    // We only use it in an attempt to attach the pcl timing data to the present
-                    auto ij = mPclTimingDataByPclFrameId.find(key);
-                    if (ij != mPclTimingDataByPclFrameId.end()) {
-                        if (ij->second.PclOutOfBandPresentStartTime == 0) {
-                            ij->second.PclOutOfBandPresentStartTime = timestamp;
-                        }
-                    }
-                    else {
-                        AppTimingData data;
-                        data.PclOutOfBandPresentStartTime = timestamp;
-                        data.ProcessId = processId;
-                        data.FrameId = frameId;
-                        mPclTimingDataByPclFrameId.emplace(key, data);
-                    }
-
-                }
-                break;
-                }
+                HandlePclMarker(pEventRecord->EventHeader.ProcessId, frameId, marker,
+                    pEventRecord->EventHeader.TimeStamp.QuadPart);
             } else if (eventName.value() == L"PCLStatsInput" ||
                        eventName.value() == L"ReflexStatsInput") {
                 auto processId = pEventRecord->EventHeader.ProcessId;
                 auto timestamp = pEventRecord->EventHeader.TimeStamp.QuadPart;
-                mLatestPingTimestampByProcessId[processId] = timestamp;
+                mPclProcessState[processId].LatestPing = timestamp;
 
             } else if (eventName.value() == L"PCLStatsShutdown" ||
                        eventName.value() == L"ReflexStatsShutdown") {
@@ -3613,8 +3525,7 @@ void PMTraceConsumer::HandlePclEvent(EVENT_RECORD* pEventRecord)
                 auto processId = pEventRecord->EventHeader.ProcessId;
                 std::erase_if(mPclTimingDataByPclFrameId, [processId](const auto& p) {
                     return p.first.second == processId; });
-                std::erase_if(mLatestPingTimestampByProcessId, [processId](const auto& p) {
-                    return p.first == processId; });
+                mPclProcessState.erase(processId);
 
             }
             else {
@@ -3873,7 +3784,7 @@ void PMTraceConsumer::ResetPresentTrackingData(bool shrink) {
         decltype(mAppTimingDataByAppFrameId){}.swap(mAppTimingDataByAppFrameId);
         decltype(mPclTimingDataByPclFrameId){}.swap(mPclTimingDataByPclFrameId);
         decltype(mHybridPresentModeBySwapChainPid){}.swap(mHybridPresentModeBySwapChainPid);
-        decltype(mLatestPingTimestampByProcessId){}.swap(mLatestPingTimestampByProcessId);
+        decltype(mPclProcessState){}.swap(mPclProcessState);
     } else {
         mPresentByThreadId.clear();
         mOrderedPresentsByProcessId.clear();
@@ -3888,7 +3799,7 @@ void PMTraceConsumer::ResetPresentTrackingData(bool shrink) {
         mAppTimingDataByAppFrameId.clear();
         mPclTimingDataByPclFrameId.clear();
         mHybridPresentModeBySwapChainPid.clear();
-        mLatestPingTimestampByProcessId.clear();
+        mPclProcessState.clear();
     }
 
     // Input association state
@@ -3896,9 +3807,6 @@ void PMTraceConsumer::ResetPresentTrackingData(bool shrink) {
     mRetrievedInput.clear();
     mLastInputDeviceReadTime = 0;
     mLastInputDeviceType = InputDeviceType::None;
-
-    // Reset PCL State
-    mUsingOutOfBoundPresentStart = false;
 
     // Reset GPU/NV tracking helpers
     mGpuTrace.~GpuTrace();
@@ -3995,16 +3903,21 @@ AppTimingData* PMTraceConsumer::ExtractAppTimingData(
             // For PC latency we match app timing data using findClosestBeforePresentStart.
             itToReturn = findClosestBeforePresentStart();
 
-            // A present that does not assign the data (a generated frame) may only use data newer
-            // than all data already assigned to a present of the process.  Older unassigned data
-            // was passed over by the application presents and is stale.
-            if (!assignToPresent && itToReturn != timingDataByFrameId.end()) {
+            // A generated frame must not reuse older data passed over by an application present.
+            // Likewise, do not report an orphan warp after another PCL frame has superseded it.
+            if (itToReturn != timingDataByFrameId.end() &&
+                (!assignToPresent || itToReturn->second.PclMarkers.FrameWarpDetected())) {
                 uint64_t candidateValue = timingSelector(itToReturn->second);
+                if (mDeferralTimeLimit && presentStartTime - candidateValue >= mDeferralTimeLimit) {
+                    return nullptr;
+                }
                 for (auto const& entry : timingDataByFrameId) {
-                    if (entry.first.second == processId && entry.second.AssignedToPresent &&
-                        timingSelector(entry.second) >= candidateValue) {
-                        itToReturn = timingDataByFrameId.end();
-                        break;
+                    if (entry.first.second != processId || !entry.second.AssignedToPresent) {
+                        continue;
+                    }
+                    uint64_t assigned = timingSelector(entry.second);
+                    if (assigned >= candidateValue && (!assignToPresent || assigned < presentStartTime)) {
+                        return nullptr;
                     }
                 }
             }
@@ -4155,7 +4068,7 @@ void PMTraceConsumer::WriteDiagnostics()
         "            win32kToken=%zu dxgkToken=%zu dxgkTokenData=%zu dxgkContext=%zu vidPnLayer=%zu lastPresentByWindow=%zu\n"
         "            presentsWaitingForDWM=%zu (distinct=%zu completed=%zu) dwmPid=%u dwmThread=%u\n"
         "            appTimingData=%zu (noPresentStart=%zu assigned=%zu pids=%zu maxPid=%u max=%zu) presentByAppFrameId=%zu\n"
-        "            pclTimingData=%zu latestPing=%zu hybridMode=%zu pendingPresentFrameType=%zu pendingFlipFrameType=%zu enableFlipFrameType=%d\n"
+        "            pclTimingData=%zu pclProcesses=%zu hybridMode=%zu pendingPresentFrameType=%zu pendingFlipFrameType=%zu enableFlipFrameType=%d\n"
         "            mouseClickByHwnd=%zu retrievedInput=%zu processEvents=%zu metadata=%zu nvFlipReq=%zu nvLastFlip=%zu\n",
         (long long) pmdiag::gLivePresentEvents.load(), (long long) pmdiag::gTotalPresentEvents.load(),
         trackedNonNull, completedCount, readyCount, GetNumOverflowedPresents(),
@@ -4168,7 +4081,7 @@ void PMTraceConsumer::WriteDiagnostics()
         mPresentsWaitingForDWM.size(), dwmWaitingDistinct.size(), dwmWaitingCompleted, DwmProcessId, DwmPresentThreadId,
         mAppTimingDataByAppFrameId.size(), appTimingNoPresentStart, appTimingAssigned, appTimingByPid.size(),
         appTimingMaxPid, appTimingMax, mPresentByAppFrameId.size(),
-        mPclTimingDataByPclFrameId.size(), mLatestPingTimestampByProcessId.size(), mHybridPresentModeBySwapChainPid.size(),
+        mPclTimingDataByPclFrameId.size(), mPclProcessState.size(), mHybridPresentModeBySwapChainPid.size(),
         mPendingPresentFrameTypeEvents.size(), mPendingFlipFrameTypeEvents.size(), (int) mEnableFlipFrameTypeEvents,
         mReceivedMouseClickByHwnd.size(), mRetrievedInput.size(), processEventCount, mMetadata.metadata_.size(),
         mNvTraceConsumer.mNvFlipRequestByThreadId.size(), mNvTraceConsumer.mLastFlipTimeByHead.size());

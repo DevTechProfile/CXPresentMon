@@ -57,7 +57,8 @@ A binary of the console application is provided in the release, e.g.:
 | `--track_hw_measurements`      | Tracks HW-measured latency and/or power data coming from a LMT and/or PCAT device. |
 | `--track_app_timing`           | Track app timines for each displayed frame; requires application and/or driver instrumentation using Intel-PresentMon provider. |
 | `--track_hybrid_present`       | Tracks if the present is a hybrid present and is performing a cross adapter copy. |
-| `--track_pc_latency`           | Track app timines for each displayed frame; requires application instrumentation using PC Latency events. |
+| `--track_pc_latency`           | Track application timings using PC Latency events. |
+| `--write_pcl_markers`          | Add PCL marker timestamps and Frame Warp detection to CSV. Enables `--track_pc_latency` and `--write_frame_id`. |
 
 ## Comma-separated value (CSV) file output
 
@@ -72,6 +73,49 @@ If `--multi_csv` is used, then one CSV is created for each process captured and
 
 If `--hotkey` is used, then one CSV is created for each time recording is started and "-\<Index>" is
 appended to the file name.
+
+### Reflex Frame Warp diagnostics
+
+[Scripts/Test-FrameWarp.ps1](Scripts/Test-FrameWarp.ps1) records 30 seconds of
+THE FINALS (Discovery.exe) and summarizes the CSV saved beside the executable.
+Run from the repository root, adjusting the build path as needed.
+
+```powershell
+.\Scripts\Test-FrameWarp.ps1 -PresentMonPath .\build-console-vs2022-x64\Release\PresentMon-2.6.1-x64.exe
+```
+
+Use `-ProcessName` to select another game or `-EtlPath` to replay a trace.
+When the script is beside a single x64 console build, you can omit `-PresentMonPath`.
+
+Use `--write_pcl_markers` for two otherwise identical runs with Reflex enabled.
+Toggle Frame Warp between runs. For example, from a PowerShell prompt in the
+directory containing the console build, use the actual game process name:
+
+```powershell
+$file = "PCL-$(Get-Date -Format yyyyMMdd-HHmmss).csv"
+.\PresentMon-2.6.1-x64.exe --session_name "PCL-$PID" --process_name Discovery.exe --write_pcl_markers --qpc_time --track_frame_type --timed 30 --terminate_after_timed --output_file $file
+Import-Csv $file | Group-Object PCLFrameWarpDetected | Select-Object Name, Count
+```
+
+The diagnostic columns are available in the default and v2 CSV formats.
+`PCLFrameWarpDetected` reports evidence for the matched PCL frame.
+
+| Value | Meaning |
+| --- | --- |
+| `1` | At least one LateWarpPresent or LateWarpRenderSubmit marker (15, 16, 18, 19) was observed. |
+| `0` | A PCL frame matched without any of those markers. Camera and async markers alone do not establish Frame Warp. |
+| `NA` | No PCL frame matched this present. |
+
+The CSV includes the QPC ticks of the selected present marker, simulation start,
+and [Streamline PCL markers 13 through 22](https://github.com/NVIDIA-RTX/Streamline/blob/main/include/sl_pcl.h).
+Missing timestamps are `NA`. `PCLNumPresentsInBatchQPC` is the event time, not a count.
+Use `--qpc_time` to compare these timestamps with `TimeInQPC`.
+
+The match uses the nearest preceding PCL present start for the same process, preferring
+LateWarpPresentStart within a PCL frame. Generated frames can share a PCL frame ID.
+Rows contain the markers seen by present completion. A missing marker cannot confirm
+that the game's setting was off. `MsPCLatency` still measures conventional PC latency.
+These diagnostics do not measure camera rotation latency.
 
 ### CSV columns
 

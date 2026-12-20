@@ -17,6 +17,39 @@ static void WriteMetricOrZero(FILE* fp, double value, int precision = 4)
     fwprintf(fp, L",%.*lf", precision, HasFrameMetricValue(value) ? value : 0);
 }
 
+static void WritePclMarkerHeader(FILE* fp)
+{
+    fwprintf(fp, L",PCLFrameWarpDetected,PCLMatchedPresentStartQPC,PCLSimulationStartQPC"
+                 L",PCLControllerInputSampleQPC,PCLDeltaTCalculationQPC"
+                 L",PCLLateWarpPresentStartQPC,PCLLateWarpPresentEndQPC,PCLCameraConstructedQPC"
+                 L",PCLLateWarpRenderSubmitStartQPC,PCLLateWarpRenderSubmitEndQPC"
+                 L",PCLVendorInternalAsyncPresentStartQPC,PCLVendorInternalAsyncPresentEndQPC"
+                 L",PCLNumPresentsInBatchQPC");
+}
+
+static void WritePclMarkers(FILE* fp, Nvidia_PCL::MarkerTiming const& markers, uint64_t simStart)
+{
+    // PCL frame zero is valid. Only a matched present supplies evidence either way.
+    if (markers.MatchedPresentStart != 0) {
+        fwprintf(fp, L",%d", (int)markers.FrameWarpDetected());
+    } else {
+        fwprintf(fp, L",NA");
+    }
+
+    for (auto time : { markers.MatchedPresentStart, simStart,
+        markers.ControllerInputSample, markers.DeltaTCalculation,
+        markers.LateWarpPresentStart, markers.LateWarpPresentEnd, markers.CameraConstructed,
+        markers.LateWarpRenderSubmitStart, markers.LateWarpRenderSubmitEnd,
+        markers.VendorInternalAsyncPresentStart, markers.VendorInternalAsyncPresentEnd,
+        markers.NumPresentsInBatch }) {
+        if (time != 0) {
+            fwprintf(fp, L",%llu", time);
+        } else {
+            fwprintf(fp, L",NA");
+        }
+    }
+}
+
 void IncrementRecordingCount()
 {
     gRecordingCount += 1;
@@ -516,6 +549,9 @@ void WriteCsvHeader<FrameMetrics>(FILE* fp)
             fwprintf(fp, L",PCLFrameId");
         }
     }
+    if (args.mWritePclMarkers) {
+        WritePclMarkerHeader(fp);
+    }
     if (args.mTrackEtwStatus) {
         fwprintf(fp, L",EtwBufferFillPct"
                      L",EtwBuffersInUse"
@@ -670,6 +706,9 @@ void WriteCsvHeader<pmon::util::metrics::FrameMetrics>(FILE* fp)
         if (args.mTrackPcLatency) {
             fwprintf(fp, L",PCLFrameId");
         }
+    }
+    if (args.mWritePclMarkers) {
+        WritePclMarkerHeader(fp);
     }
     fwprintf(fp, L"\n");
 
@@ -883,6 +922,9 @@ void WriteCsvRow<FrameMetrics>(
         if (args.mTrackPcLatency) {
             fwprintf(fp, L",%u", p.PclFrameId);
         }
+    }
+    if (args.mWritePclMarkers) {
+        WritePclMarkers(fp, p.PclMarkers, p.PclSimStartTime);
     }
     if (args.mTrackEtwStatus) {
         fwprintf(fp, L",%.1lf,%lu,%lu,%lu,%lu,%lu",
@@ -1118,6 +1160,9 @@ void WriteCsvRow<pmon::util::metrics::FrameMetrics>(
             fwprintf(fp, L",%u", p.PclFrameId);
         }
     }
+    if (args.mWritePclMarkers) {
+        WritePclMarkers(fp, p.PclMarkers, p.PclSimStartTime);
+    }
     fwprintf(fp, L"\n");
 
     if (args.mCSVOutput == CSVOutput::Stdout) {
@@ -1349,6 +1394,9 @@ void WriteCsvRow<pmon::util::metrics::FrameMetrics>(
         if (args.mTrackPcLatency) {
             fwprintf(fp, L",%u", p.pclFrameId);
         }
+    }
+    if (args.mWritePclMarkers) {
+        WritePclMarkers(fp, p.pclMarkers, p.pclSimStartTime);
     }
     fwprintf(fp, L"\n");
 
