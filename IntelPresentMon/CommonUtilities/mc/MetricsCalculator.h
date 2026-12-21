@@ -16,7 +16,8 @@ namespace pmon::util::metrics
 
         // State changes to apply to SwapChain
         struct StateDeltas {
-            std::optional<double> newInput2FrameStartEma;
+            std::optional<double> newInput2FrameStartSample;
+            uint64_t pclInputPing = 0;
             std::optional<double> newAccumulatedInput2FrameStart;
             std::optional<uint64_t> newLastReceivedPclSimStart;
             std::optional<uint64_t> lastReceivedNotDisplayedAllInputTime;

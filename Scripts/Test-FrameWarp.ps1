@@ -2,7 +2,7 @@
 param(
     [string] $PresentMonPath,
     [Parameter(ParameterSetName = 'Live')]
-    [string] $ProcessName = 'Discovery.exe',
+    [string] $ProcessName = 'Discovery-d.exe',
     [Parameter(ParameterSetName = 'Live')]
     [ValidateRange(1,3600)]
     [int] $Seconds = 30,

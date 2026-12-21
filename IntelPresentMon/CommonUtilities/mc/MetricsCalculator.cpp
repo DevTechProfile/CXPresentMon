@@ -27,8 +27,6 @@ namespace pmon::util::metrics
                 chainState.lastReceivedNotDisplayedAllInputTime = 0;
                 chainState.lastReceivedNotDisplayedMouseClickTime = 0;
                 chainState.lastReceivedNotDisplayedAppProviderInputTime = 0;
-                chainState.lastReceivedNotDisplayedPclSimStart = 0;
-                chainState.lastReceivedNotDisplayedPclInputTime = 0;
             }
 
             // Dropped-frame input for all-input latency
@@ -66,11 +64,12 @@ namespace pmon::util::metrics
                     *d.newAccumulatedInput2FrameStart;
             }
 
-            // Running EMA of PC latency input to frame-start time
-            if (d.newInput2FrameStartEma)
-            {
-                chainState.Input2FrameStartTimeEma =
-                    *d.newInput2FrameStartEma;
+            // PCL carry-over is independent of the mouse and app input caches.
+            if (d.newInput2FrameStartSample) {
+                chainState.pclInputWindow.Add(d.pclInputPing, *d.newInput2FrameStartSample);
+                chainState.lastReceivedNotDisplayedPclInputTime = 0;
+            } else if (d.pclInputPing) {
+                chainState.lastReceivedNotDisplayedPclInputTime = d.pclInputPing;
             }
         }
         

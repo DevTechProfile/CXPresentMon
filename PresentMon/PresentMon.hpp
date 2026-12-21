@@ -109,6 +109,7 @@ struct CommandLineArgs {
     bool mStopExistingSession;
     bool mWriteDisplayMetadata;
     bool mWriteFrameId;
+    bool mWriteFrameWarp;
     bool mWritePclMarkers;
     bool mWriteDisplayTime;
     bool mDisableOfflineBackpressure;

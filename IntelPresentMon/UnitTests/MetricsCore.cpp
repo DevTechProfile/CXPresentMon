@@ -5980,6 +5980,49 @@ TEST_CLASS(ComputeMetricsForPresentTests)
     public:
         // V1: ComputeMetricsForPresent (nullptr next). V2: *_ProcessPresent duplicates.
 
+        TEST_METHOD(PcLatency_Sma10CountsPingsNotDisplayRows)
+        {
+            QpcConverter qpc(10'000'000, 0);
+            SwapChainCoreState state{};
+            auto display = [&](uint64_t ping, uint64_t sim) {
+                FrameData p{};
+                p.pclInputPingTime = ping;
+                p.pclSimStartTime = sim;
+                p.finalState = PresentResult::Presented;
+                p.displayed.PushBack({ FrameType::Application, sim + 30'000 });
+                return ComputeMetricsForPresent(qpc, p, state)[0].metrics.msPcLatency;
+            };
+
+            Assert::IsFalse(HasMetricValue(display(0, 1)));
+            Assert::IsFalse(HasMetricValue(display(3, 2)));
+            for (uint64_t i = 0; i <= 11; ++i) {
+                const auto ping = (i + 1) * 200'000;
+                const auto sim = ping + i * 10'000;
+                // Include zero. After filling the ring, retain i-9 through i.
+                const double expected = 3.0 + (i < 10 ? i * 0.5 : i - 4.5);
+                Assert::AreEqual(expected, display(ping, sim), 0.0001);
+                Assert::AreEqual(expected, display(ping, sim), 0.0001);
+                Assert::AreEqual(expected, display(0, sim + 50'000), 0.0001);
+            }
+        }
+
+        TEST_METHOD(PcLatency_DroppedZeroDurationPingCarriesToDisplay)
+        {
+            QpcConverter qpc(10'000'000, 0);
+            SwapChainCoreState state{};
+            FrameData dropped{};
+            dropped.finalState = PresentResult::Discarded;
+            dropped.pclInputPingTime = dropped.pclSimStartTime = 10'000;
+            (void)ComputeMetricsForPresent(qpc, dropped, state);
+            FrameData shown{};
+            shown.finalState = PresentResult::Presented;
+            shown.pclSimStartTime = 30'000;
+            shown.displayed.PushBack({ FrameType::Application, 60'000 });
+            const auto result = ComputeMetricsForPresent(qpc, shown, state);
+            Assert::AreEqual(5.0, result[0].metrics.msPcLatency, 0.0001);
+            Assert::AreEqual(2.0, state.pclInputWindow.Mean(), 0.0001);
+        }
+
         TEST_METHOD(PcLatency_PendingSequence_DroppedDroppedDisplayed_P0P1P2P3)
         {
             QpcConverter      qpc(10'000'000, 0);
@@ -6155,7 +6198,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::IsFalse(HasMetricValue(p3_rows[0].computed.metrics.msPcLatency));
         }
 
-        TEST_METHOD(PcLatency_SingleDisplayed_DirectSample_FirstEma)
+        TEST_METHOD(PcLatency_SingleDisplayed_DirectSample_FirstSample)
         {
             QpcConverter      qpc(10'000'000, 0);
             SwapChainCoreState state{};
@@ -6174,15 +6217,14 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::IsTrue(p0_metrics.msPcLatency > 0.0);
             AssertAreEqualWithinTolerance(0.0, state.accumulatedInput2FrameStartTime, 0.0001);
 
-            double deltaPingSim = qpc.DeltaUnsignedMilliSeconds(10'000, 20'000);
-            double expectedEma = pmon::util::CalculateEma(0.0, deltaPingSim, 0.1);
-            Assert::AreEqual(expectedEma, state.Input2FrameStartTimeEma, 0.0001);
+            const double expectedMean = qpc.DeltaUnsignedMilliSeconds(10'000, 20'000);
+            Assert::AreEqual(expectedMean, state.pclInputWindow.Mean(), 0.0001);
 
-            double expectedLatency = expectedEma + qpc.DeltaSignedMilliSeconds(20'000, 50'000);
+            double expectedLatency = expectedMean + qpc.DeltaSignedMilliSeconds(20'000, 50'000);
             AssertAreEqualWithinTolerance(expectedLatency, p0_metrics.msPcLatency, 0.0001);
         }
 
-        TEST_METHOD(PcLatency_SingleDisplayed_DirectSample_FirstEma_ProcessPresent)
+        TEST_METHOD(PcLatency_SingleDisplayed_DirectSample_FirstSample_ProcessPresent)
         {
             QpcConverter qpc(10'000'000, 0);
             UnifiedSwapChain swapChain{};
@@ -6215,15 +6257,14 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::IsTrue(HasMetricValue(p0_metrics.msPcLatency));
             Assert::IsTrue(p0_metrics.msPcLatency > 0.0);
 
-            double deltaPingSim = qpc.DeltaUnsignedMilliSeconds(10'000, 20'000);
-            double expectedEma = pmon::util::CalculateEma(0.0, deltaPingSim, 0.1);
-            Assert::AreEqual(expectedEma, swapChain.swapChain.Input2FrameStartTimeEma, 0.0001);
+            const double expectedMean = qpc.DeltaUnsignedMilliSeconds(10'000, 20'000);
+            Assert::AreEqual(expectedMean, swapChain.swapChain.pclInputWindow.Mean(), 0.0001);
 
-            double expectedLatency = expectedEma + qpc.DeltaSignedMilliSeconds(20'000, 50'000);
+            double expectedLatency = expectedMean + qpc.DeltaSignedMilliSeconds(20'000, 50'000);
             AssertAreEqualWithinTolerance(expectedLatency, p0_metrics.msPcLatency, 0.0001);
         }
 
-        TEST_METHOD(PcLatency_TwoDisplayed_DirectSamples_UpdateEma)
+        TEST_METHOD(PcLatency_TwoDisplayed_DirectSamples_UpdateMean)
         {
             QpcConverter      qpc(10'000'000, 0);
             SwapChainCoreState state{};
@@ -6237,11 +6278,11 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p0_results = ComputeMetricsForPresent(qpc, p0, state);
             Assert::AreEqual(size_t(1), p0_results.size());
             Assert::IsTrue(HasMetricValue(p0_results[0].metrics.msPcLatency));
-            double emaAfterP0 = state.Input2FrameStartTimeEma;
-            Assert::IsTrue(emaAfterP0 > 0.0);
+            double meanAfterP0 = state.pclInputWindow.Mean();
+            Assert::IsTrue(meanAfterP0 > 0.0);
 
             FrameData p1{};
-            p1.pclInputPingTime = 30'000;
+            p1.pclInputPingTime = 20'000;
             p1.pclSimStartTime = 40'000;
             p1.finalState = PresentResult::Presented;
             p1.displayed.PushBack({ FrameType::Application, 70'000 });
@@ -6249,13 +6290,14 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p1_results = ComputeMetricsForPresent(qpc, p1, state);
             Assert::AreEqual(size_t(1), p1_results.size());
             Assert::IsTrue(HasMetricValue(p1_results[0].metrics.msPcLatency));
-            double emaAfterP1 = state.Input2FrameStartTimeEma;
-            Assert::IsTrue(emaAfterP1 > 0.0);
-            Assert::IsTrue(emaAfterP1 != emaAfterP0);
+            double meanAfterP1 = state.pclInputWindow.Mean();
+            Assert::IsTrue(meanAfterP1 > 0.0);
+            Assert::AreEqual(1.0, meanAfterP0, 0.0001);
+            Assert::AreEqual(1.5, meanAfterP1, 0.0001);
             AssertAreEqualWithinTolerance(0.0, state.accumulatedInput2FrameStartTime, 0.0001);
         }
 
-        TEST_METHOD(PcLatency_TwoDisplayed_DirectSamples_UpdateEma_ProcessPresent)
+        TEST_METHOD(PcLatency_TwoDisplayed_DirectSamples_UpdateMean_ProcessPresent)
         {
             QpcConverter qpc(10'000'000, 0);
             UnifiedSwapChain swapChain{};
@@ -6277,7 +6319,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(size_t(0), swapChain.ProcessPresent(qpc, std::move(p0)).size());
 
             FrameData p1{};
-            p1.pclInputPingTime = 30'000;
+            p1.pclInputPingTime = 20'000;
             p1.pclSimStartTime = 40'000;
             p1.finalState = PresentResult::Presented;
             p1.displayed.PushBack({ FrameType::Application, 70'000 });
@@ -6285,7 +6327,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p0_rows = swapChain.ProcessPresent(qpc, std::move(p1));
             Assert::AreEqual(size_t(1), p0_rows.size());
             Assert::IsTrue(HasMetricValue(p0_rows[0].computed.metrics.msPcLatency));
-            double emaAfterP0 = swapChain.swapChain.Input2FrameStartTimeEma;
+            double meanAfterP0 = swapChain.swapChain.pclInputWindow.Mean();
 
             FrameData p2{};
             p2.finalState = PresentResult::Presented;
@@ -6294,8 +6336,9 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p1_rows = swapChain.ProcessPresent(qpc, std::move(p2));
             Assert::AreEqual(size_t(1), p1_rows.size());
             Assert::IsTrue(HasMetricValue(p1_rows[0].computed.metrics.msPcLatency));
-            double emaAfterP1 = swapChain.swapChain.Input2FrameStartTimeEma;
-            Assert::IsTrue(emaAfterP1 != emaAfterP0);
+            double meanAfterP1 = swapChain.swapChain.pclInputWindow.Mean();
+            Assert::AreEqual(1.0, meanAfterP0, 0.0001);
+            Assert::AreEqual(1.5, meanAfterP1, 0.0001);
         }
 
         TEST_METHOD(PcLatency_Dropped_DirectPcl_InitializesAccum)
@@ -6439,7 +6482,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(uint64_t(25'000), swapChain.swapChain.lastReceivedNotDisplayedPclSimStart);
         }
 
-        TEST_METHOD(PcLatency_Displayed_SimOnly_NoAccum_UsesExistingEma)
+        TEST_METHOD(PcLatency_Displayed_SimOnly_NoAccum_UsesExistingMean)
         {
             QpcConverter      qpc(10'000'000, 0);
             SwapChainCoreState state{};
@@ -6453,7 +6496,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p0_results = ComputeMetricsForPresent(qpc, p0, state);
             Assert::AreEqual(size_t(1), p0_results.size());
             Assert::IsTrue(HasMetricValue(p0_results[0].metrics.msPcLatency));
-            Assert::IsTrue(state.Input2FrameStartTimeEma > 0.0);
+            Assert::IsTrue(state.pclInputWindow.Mean() > 0.0);
 
             FrameData p1{};
             p1.pclSimStartTime = 35'000;
@@ -6464,10 +6507,10 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(size_t(1), p1_results.size());
             Assert::IsTrue(HasMetricValue(p1_results[0].metrics.msPcLatency));
             AssertAreEqualWithinTolerance(0.0, state.accumulatedInput2FrameStartTime, 0.0001);
-            Assert::IsTrue(state.Input2FrameStartTimeEma > 0.0);
+            Assert::IsTrue(state.pclInputWindow.Mean() > 0.0);
         }
 
-        TEST_METHOD(PcLatency_Displayed_SimOnly_NoAccum_UsesExistingEma_ProcessPresent)
+        TEST_METHOD(PcLatency_Displayed_SimOnly_NoAccum_UsesExistingMean_ProcessPresent)
         {
             QpcConverter qpc(10'000'000, 0);
             UnifiedSwapChain swapChain{};
@@ -6521,7 +6564,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             auto p0_results = ComputeMetricsForPresent(qpc, p0, state);
             Assert::AreEqual(size_t(1), p0_results.size());
             Assert::IsTrue(HasMetricValue(p0_results[0].metrics.msPcLatency));
-            double emaAfterP0 = state.Input2FrameStartTimeEma;
+            double meanAfterP0 = state.pclInputWindow.Mean();
             uint64_t fallbackSimStart = state.lastSimStartTime;
             Assert::AreEqual(uint64_t(30'000), fallbackSimStart);
 
@@ -6533,9 +6576,9 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(size_t(1), p1_results.size());
             const auto& p1_metrics = p1_results[0].metrics;
             Assert::IsTrue(HasMetricValue(p1_metrics.msPcLatency));
-            AssertAreEqualWithinTolerance(emaAfterP0, state.Input2FrameStartTimeEma, 0.0001);
+            AssertAreEqualWithinTolerance(meanAfterP0, state.pclInputWindow.Mean(), 0.0001);
 
-            double expectedLatency = emaAfterP0 + qpc.DeltaSignedMilliSeconds(fallbackSimStart, 90'000);
+            double expectedLatency = meanAfterP0 + qpc.DeltaSignedMilliSeconds(fallbackSimStart, 90'000);
             AssertAreEqualWithinTolerance(expectedLatency, p1_metrics.msPcLatency, 0.0001);
         }
 
@@ -6566,7 +6609,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
 
             auto p0_rows = swapChain.ProcessPresent(qpc, std::move(p1));
             Assert::AreEqual(size_t(1), p0_rows.size());
-            double emaAfterP0 = swapChain.swapChain.Input2FrameStartTimeEma;
+            double meanAfterP0 = swapChain.swapChain.pclInputWindow.Mean();
             uint64_t fallbackSimStart = swapChain.swapChain.lastSimStartTime;
 
             FrameData p2{};
@@ -6588,7 +6631,7 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(size_t(2), p1_rows.size());
             Assert::AreEqual(uint64_t(90'000), p1_rows[0].computed.metrics.screenTimeQpc);
 
-            double expectedLatency = emaAfterP0 + qpc.DeltaSignedMilliSeconds(fallbackSimStart, 90'000);
+            double expectedLatency = meanAfterP0 + qpc.DeltaSignedMilliSeconds(fallbackSimStart, 90'000);
             AssertAreEqualWithinTolerance(expectedLatency, p1_rows[0].computed.metrics.msPcLatency, 0.0001);
         }
 
@@ -6692,10 +6735,8 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             const auto& p0_metrics = p0_results[0].metrics;
             Assert::IsTrue(HasMetricValue(p0_metrics.msPcLatency));
 
-            double expectedFirstEma = pmon::util::CalculateEma(0.0,
-                qpc.DeltaUnsignedMilliSeconds(100'000, 120'000),
-                0.1);
-            AssertAreEqualWithinTolerance(expectedFirstEma, state.Input2FrameStartTimeEma, 0.0001);
+            const double expectedFirstSample = qpc.DeltaUnsignedMilliSeconds(100'000, 120'000);
+            AssertAreEqualWithinTolerance(expectedFirstSample, state.pclInputWindow.Mean(), 0.0001);
             AssertAreEqualWithinTolerance(0.0, state.accumulatedInput2FrameStartTime, 0.0001);
             Assert::AreEqual(uint64_t(0), state.lastReceivedNotDisplayedPclSimStart);
         }
@@ -6741,10 +6782,8 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             Assert::AreEqual(size_t(1), rows.size());
             Assert::IsTrue(HasMetricValue(rows[0].computed.metrics.msPcLatency));
 
-            double expectedFirstEma = pmon::util::CalculateEma(0.0,
-                qpc.DeltaUnsignedMilliSeconds(100'000, 120'000),
-                0.1);
-            AssertAreEqualWithinTolerance(expectedFirstEma, swapChain.swapChain.Input2FrameStartTimeEma, 0.0001);
+            const double expectedFirstSample = qpc.DeltaUnsignedMilliSeconds(100'000, 120'000);
+            AssertAreEqualWithinTolerance(expectedFirstSample, swapChain.swapChain.pclInputWindow.Mean(), 0.0001);
             AssertAreEqualWithinTolerance(0.0, swapChain.swapChain.accumulatedInput2FrameStartTime, 0.0001);
             Assert::AreEqual(uint64_t(0), swapChain.swapChain.lastReceivedNotDisplayedPclSimStart);
         }

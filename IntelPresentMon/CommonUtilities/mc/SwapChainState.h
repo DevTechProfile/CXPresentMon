@@ -2,10 +2,44 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include "MetricsTypes.h"
 
 namespace pmon::util::metrics {
+
+// One sample per PCL ping, even if several display rows share its frame.
+class PclInputWindow {
+public:
+    void Add(uint64_t ping, double sample)
+    {
+        sum += sample - samples[next];
+        samples[next] = sample;
+        next = (next + 1) % samples.size();
+        if (count < samples.size()) ++count;
+        lastPing = ping;
+    }
+
+    // Calculation precedes ApplyStateDeltas. Include a pending sample in the
+    // current row without mutating the swap chain or copying the ring.
+    double Mean(std::optional<double> pending = std::nullopt) const
+    {
+        if (pending) {
+            return (sum + (*pending - samples[next])) / (count < samples.size() ? count + 1 : count);
+        }
+        return count ? sum / count : 0.0;
+    }
+
+    uint64_t LastPing() const { return lastPing; }
+
+private:
+    std::array<double, 10> samples{};
+    double sum = 0.0;
+    size_t count = 0;
+    size_t next = 0;
+    uint64_t lastPing = 0;
+};
 
 struct SwapChainCoreState {
 
@@ -61,8 +95,7 @@ struct SwapChainCoreState {
     // Accumulated PC latency input to frame start time due to dropped Present() calls
     double accumulatedInput2FrameStartTime = 0.0;
 
-    // Input to Frame Start EMA
-    double Input2FrameStartTimeEma = 0.0;
+    PclInputWindow pclInputWindow;
 
     // NVIDIA Specific Tracking
     uint64_t lastDisplayedFlipDelay = 0;

@@ -301,6 +301,7 @@ void PrintUsage()
         LR"(--track_app_timing)", LR"(Track app times for each displayed frame; requires application and/or driver instrumentation using Intel-PresentMon provider.)",
         LR"(--track_hybrid_present)", LR"(Tracks if the present is a hybrid present and is performing a cross adapter copy.)",
         LR"(--track_pc_latency)", LR"(Track app timings for each displayed frame; requires application instrumentation using PC Latency events.)",
+        LR"(--write_frame_warp)", LR"(Append PCLFrameWarpDetected (1, 0 or NA) to CSV. Enables --track_pc_latency.)",
         LR"(--write_pcl_markers)", LR"(Append PCL marker QPC timestamps and Frame Warp detection to CSV. Enables --track_pc_latency and --write_frame_id.)",
         LR"(--set_circular_buffer_size)", LR"(Overide the default present event circular buffer size of 2048. Must be a power of 2.)",
     };
@@ -413,6 +414,7 @@ bool ParseCommandLine(int argc, wchar_t** argv)
     args->mWriteDisplayMetadata = false;
     args->mWriteFrameId = false;
     args->mTrackPcLatency = false;
+    args->mWriteFrameWarp = false;
     args->mWritePclMarkers = false;
     args->mWriteDisplayTime = false;
     args->mDisableOfflineBackpressure = false;
@@ -483,6 +485,7 @@ bool ParseCommandLine(int argc, wchar_t** argv)
         #if PRESENTMON_ENABLE_DEBUG_TRACE
         else if (ParseArg(argv[i], L"debug_verbose_trace")) { verboseTrace = true; continue; }
         #endif
+        else if (ParseArg(argv[i], L"write_frame_warp")) { args->mWriteFrameWarp = true; continue; }
         else if (ParseArg(argv[i], L"write_pcl_markers")) { args->mWritePclMarkers = true; continue; }
         else if (ParseArg(argv[i], L"write_frame_id")) { args->mWriteFrameId = true; continue; }
         else if (ParseArg(argv[i], L"write_display_time")) { args->mWriteDisplayTime = true; continue; }
@@ -604,14 +607,17 @@ bool ParseCommandLine(int argc, wchar_t** argv)
         args->mWriteDisplayMetadata = false;
     }
 
-    if (args->mWritePclMarkers) {
+    if (args->mWritePclMarkers || args->mWriteFrameWarp) {
         if (args->mUseV1Metrics || csvOutputNone) {
-            PrintWarning(L"warning: ignoring --write_pcl_markers due to %ls.\n",
+            PrintWarning(L"warning: ignoring %ls due to %ls.\n",
+                args->mWritePclMarkers ? L"--write_pcl_markers" : L"--write_frame_warp",
                 args->mUseV1Metrics ? L"--v1_metrics" : L"--no_csv");
             args->mWritePclMarkers = false;
+            args->mWriteFrameWarp = false;
         } else {
             args->mTrackPcLatency = true;
-            args->mWriteFrameId = true;
+            args->mWriteFrameWarp = true;
+            if (args->mWritePclMarkers) args->mWriteFrameId = true;
         }
     }
 
