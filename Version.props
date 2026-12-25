@@ -4,8 +4,8 @@
     <VersionPropsImported>true</VersionPropsImported>
     <!-- CapFrameX: Intel PresentMon main as of 2026-12-04 (includes the 2.6.1 release fixes)
          plus the CapFrameX diagnostics of branch cfx/bugfixes. -->
-    <PresentMonVersion Condition="'$(PresentMonVersion)'==''">2.6.1</PresentMonVersion>
-    <PresentMonFileVersion Condition="'$(PresentMonFileVersion)'==''">2.6.1.0</PresentMonFileVersion>
+    <PresentMonVersion Condition="'$(PresentMonVersion)'==''">2.6.2</PresentMonVersion>
+    <PresentMonFileVersion Condition="'$(PresentMonFileVersion)'==''">2.6.2.0</PresentMonFileVersion>
     <PresentMonProductVersion Condition="'$(PresentMonProductVersion)'==''">$(PresentMonFileVersion)</PresentMonProductVersion>
     <PresentMonCopyright Condition="'$(PresentMonCopyright)'==''">Copyright (C) 2017-$([System.DateTime]::UtcNow.Year)</PresentMonCopyright>
   </PropertyGroup>

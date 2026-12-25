@@ -82,7 +82,7 @@ THE FINALS (Discovery-d.exe) and summarizes the CSV saved beside the executable.
 Run from the repository root, adjusting the build path as needed.
 
 ```powershell
-.\Scripts\Test-FrameWarp.ps1 -PresentMonPath .\build-console-vs2022-x64\Release\PresentMon-2.6.1-x64.exe
+.\Scripts\Test-FrameWarp.ps1 -PresentMonPath .\build-console-vs2022-x64\Release\PresentMon-2.6.2-x64.exe
 ```
 
 Use `-ProcessName` to select another game or `-EtlPath` to replay a trace.
@@ -94,7 +94,7 @@ directory containing the console build, use the actual game process name:
 
 ```powershell
 $file = "PCL-$(Get-Date -Format yyyyMMdd-HHmmss).csv"
-.\PresentMon-2.6.1-x64.exe --session_name "PCL-$PID" --process_name Discovery-d.exe --write_pcl_markers --qpc_time --track_frame_type --timed 30 --terminate_after_timed --output_file $file
+.\PresentMon-2.6.2-x64.exe --session_name "PCL-$PID" --process_name Discovery-d.exe --write_pcl_markers --qpc_time --track_frame_type --timed 30 --terminate_after_timed --output_file $file
 Import-Csv $file | Group-Object PCLFrameWarpDetected | Select-Object Name, Count
 ```
 
