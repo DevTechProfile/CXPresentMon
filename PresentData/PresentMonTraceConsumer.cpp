@@ -2386,8 +2386,7 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
     // it.  It uses the timing data of that application frame but must not assign it, otherwise
     // the application frame finds no timing data of its own.
     if (mTrackPcLatency) {
-        auto state = mPclProcessState.find(p->ProcessId);
-        bool useOutOfBand = state != mPclProcessState.end() && state->second.UsesOutOfBandPresentStart;
+        bool useOutOfBand = HasRecentOutOfBandPclPresentStart(p->ProcessId, p->PresentStartTime);
         auto selectPclStart = [useOutOfBand](const AppTimingData& data) {
             // A warp can issue its own present without an ordinary PCL PresentStart.
             if (data.PclMarkers.LateWarpPresentStart != 0) {
@@ -2632,6 +2631,27 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
             }
         }
     }
+}
+
+bool PMTraceConsumer::HasRecentOutOfBandPclPresentStart(uint32_t processId, uint64_t presentStartTime) const
+{
+    // DLSS frame generation presents from its own thread and marks that with OutOfBandPresentStart.
+    // An application can turn it off at any time.  It then only sends the ordinary PresentStart, so
+    // an out-of-band marker says nothing about presents that start much later.  The limit is a
+    // quarter of the deferral time limit (500 ms by default) because the QPC frequency is not known
+    // here.  It has to exceed the time between two application frames.
+    uint64_t const limit = mDeferralTimeLimit / 4;
+    for (auto const& entry : mPclTimingDataByPclFrameId) {
+        if (entry.first.second != processId) {
+            continue;
+        }
+        uint64_t const markerTime = entry.second.PclOutOfBandPresentStartTime;
+        if (markerTime != 0 && markerTime < presentStartTime &&
+            (limit == 0 || presentStartTime - markerTime < limit)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool PMTraceConsumer::IsStaleAppTimingData(AppTimingData const& data, uint64_t now) const
@@ -3464,7 +3484,6 @@ void PMTraceConsumer::HandlePclMarker(uint32_t processId, uint32_t frameId, Nvid
         break;
     }
     case PCLMarker::OutOfBandPresentStart:
-        mPclProcessState[processId].UsesOutOfBandPresentStart = true;
         if (data.PclOutOfBandPresentStartTime == 0) {
             data.PclOutOfBandPresentStartTime = timestamp;
         }

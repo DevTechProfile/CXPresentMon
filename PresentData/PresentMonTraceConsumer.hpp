@@ -561,7 +561,6 @@ struct PMTraceConsumer
         PairHash<uint32_t, uint32_t>>                           mPclTimingDataByPclFrameId;             // PCL frame id -> PCLTimingData
     struct PclProcessState {
         uint64_t LatestPing = 0;
-        bool UsesOutOfBandPresentStart = false;
     };
     std::unordered_map<uint32_t, PclProcessState> mPclProcessState;
 
@@ -674,6 +673,7 @@ struct PMTraceConsumer
         std::function<uint64_t(const AppTimingData&)> timingSelector, bool isPcLatency = true, bool assignToPresent = true);
     bool IsApplicationPresent(std::shared_ptr<PresentEvent> const& present);
     void SetAppTimingDataAsComplete(uint32_t processId, uint32_t appFrameId);
+    bool HasRecentOutOfBandPclPresentStart(uint32_t processId, uint64_t presentStartTime) const;
     bool IsStaleAppTimingData(AppTimingData const& data, uint64_t now) const;
 
     inline uint32_t GetRingIndex(uint32_t index)

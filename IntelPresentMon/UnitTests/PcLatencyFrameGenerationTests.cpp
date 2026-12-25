@@ -153,6 +153,97 @@ namespace PcLatencyFrameGenerationTests
             Assert::IsFalse(present->PclMarkers.FrameWarpDetected());
         }
 
+        // DLSS FG adds an OutOfBandPresentStart to each application frame. The present must be
+        // matched by it, not by the PresentStart the next application frame may already have sent.
+        TEST_METHOD(OutOfBandPresentStartIsPreferredWhileItIsSent)
+        {
+            PMTraceConsumer consumer;
+            Configure_(consumer);
+            consumer.HandlePclMarker(ProcessId, 7, PCLMarker::SimulationStart, 500);
+            consumer.HandlePclMarker(ProcessId, 7, PCLMarker::PresentStart, 1000);
+            consumer.HandlePclMarker(ProcessId, 7, PCLMarker::OutOfBandPresentStart, 1500);
+            consumer.HandlePclMarker(ProcessId, 8, PCLMarker::SimulationStart, 1100);
+            consumer.HandlePclMarker(ProcessId, 8, PCLMarker::PresentStart, 1600);
+            auto present = MakePresent_(consumer, 1700, FrameType::Application, 1);
+            consumer.CompletePresent(present);
+            Assert::AreEqual(7u, present->PclFrameId);
+            Assert::AreEqual(500ull, present->PclSimStartTime);
+            Assert::AreEqual(1500ull, present->PclMarkers.MatchedPresentStart);
+        }
+
+        // The markers stop when DLSS FG is turned off in the game. Presents have to find their PCL
+        // data by the ordinary PresentStart again, without a restart of the application or of
+        // PresentMon, and also when another kind of frame generation takes over.
+        TEST_METHOD(PresentStartIsUsedAgainAfterOutOfBandMarkersStop)
+        {
+            for (bool runtimeGenerated : { false, true }) {
+                PMTraceConsumer consumer;
+                Configure_(consumer);
+                const uint64_t window = consumer.mDeferralTimeLimit / 4;
+                uint32_t frameId = 1;
+                uint64_t time = 1000;
+
+                auto presentFrame = [&](bool outOfBand) {
+                    consumer.HandlePclMarker(ProcessId, frameId, PCLMarker::SimulationStart, time);
+                    consumer.HandlePclMarker(ProcessId, frameId, PCLMarker::PresentStart, time + 100);
+                    if (outOfBand) {
+                        consumer.HandlePclMarker(ProcessId, frameId, PCLMarker::OutOfBandPresentStart, time + 200);
+                    }
+                    if (runtimeGenerated && !outOfBand) {
+                        auto generated = MakePresent_(consumer, time + 250, FrameType::AMD_FSR_FG, frameId);
+                        consumer.CompletePresent(generated);
+                    }
+                    auto present = MakePresent_(consumer, time + 300, FrameType::Application, frameId);
+                    consumer.CompletePresent(present);
+                    return present;
+                };
+                auto assertMatched = [&](bool outOfBand) {
+                    const uint32_t expectedFrameId = frameId;
+                    const uint64_t expectedSimStart = time;
+                    auto present = presentFrame(outOfBand);
+                    Assert::AreEqual(expectedFrameId, present->PclFrameId);
+                    Assert::AreEqual(expectedSimStart, present->PclSimStartTime);
+                    Assert::AreEqual(expectedSimStart + (outOfBand ? 200 : 100),
+                        present->PclMarkers.MatchedPresentStart);
+                };
+
+                for (; frameId <= 20; ++frameId, time += 10000) {
+                    assertMatched(true);
+                }
+                // FG is off. The last marker can still belong to the next presents for a moment.
+                const uint64_t lastOutOfBand = time - 10000 + 200;
+                for (; time + 300 - lastOutOfBand < window; ++frameId, time += 10000) {
+                    presentFrame(false);
+                }
+                for (int i = 0; i < 200; ++i, ++frameId, time += 10000) {
+                    assertMatched(false);
+                }
+                // FG is turned on again.
+                for (int i = 0; i < 20; ++i, ++frameId, time += 10000) {
+                    assertMatched(true);
+                }
+            }
+        }
+
+        // Presents complete later than they start. One that started before the first out-of-band
+        // marker belongs to the time without frame generation.
+        TEST_METHOD(FirstOutOfBandMarkerDoesNotAffectEarlierPresents)
+        {
+            PMTraceConsumer consumer;
+            Configure_(consumer);
+            consumer.HandlePclMarker(ProcessId, 7, PCLMarker::SimulationStart, 500);
+            consumer.HandlePclMarker(ProcessId, 7, PCLMarker::PresentStart, 1000);
+            auto before = MakePresent_(consumer, 1100, FrameType::Application, 1);
+            consumer.HandlePclMarker(ProcessId, 8, PCLMarker::SimulationStart, 1200);
+            consumer.HandlePclMarker(ProcessId, 8, PCLMarker::PresentStart, 1300);
+            consumer.HandlePclMarker(ProcessId, 8, PCLMarker::OutOfBandPresentStart, 1400);
+            auto after = MakePresent_(consumer, 1500, FrameType::Application, 2);
+            consumer.CompletePresent(before);
+            consumer.CompletePresent(after);
+            Assert::AreEqual(7u, before->PclFrameId);
+            Assert::AreEqual(8u, after->PclFrameId);
+        }
+
         TEST_METHOD(WarpEvidenceIsLocalToOnePclFrame)
         {
             PMTraceConsumer consumer;

@@ -9,6 +9,11 @@ namespace pmon::util::metrics
 {
     namespace
     {
+        // A displayed frame without a PC latency simulation start of its own, like a generated
+        // frame, uses the previous one. An older simulation start than this belongs to a frame
+        // that is long gone: PC latency would only count up with the clock.
+        constexpr double kMaxReusedSimStartAgeMs_ = 250.0;
+
         // ---- Instrumented metrics ----
         double ComputeInstrumentedLatency(
             const QpcConverter& qpc,
@@ -165,8 +170,11 @@ namespace pmon::util::metrics
         if (!start || (!window.LastPing() && !stateDeltas.newInput2FrameStartSample)) {
             return MissingFrameMetricValue();
         }
-        return window.Mean(stateDeltas.newInput2FrameStartSample) +
-            qpc.DeltaSignedMilliSeconds(start, screenTime);
+        const double simToDisplay = qpc.DeltaSignedMilliSeconds(start, screenTime);
+        if (!sim && simToDisplay > kMaxReusedSimStartAgeMs_) {
+            return MissingFrameMetricValue();
+        }
+        return window.Mean(stateDeltas.newInput2FrameStartSample) + simToDisplay;
     }
 
     void CalculateInstrumentedMetrics(

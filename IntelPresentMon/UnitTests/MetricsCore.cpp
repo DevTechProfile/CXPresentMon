@@ -6582,6 +6582,44 @@ TEST_CLASS(ComputeMetricsForPresentTests)
             AssertAreEqualWithinTolerance(expectedLatency, p1_metrics.msPcLatency, 0.0001);
         }
 
+        TEST_METHOD(PcLatency_Displayed_NoPclSim_IgnoresOldLastSimStart)
+        {
+            QpcConverter      qpc(10'000'000, 0);
+            SwapChainCoreState state{};
+
+            FrameData p0{};
+            p0.pclInputPingTime = 10'000;
+            p0.pclSimStartTime = 30'000;
+            p0.finalState = PresentResult::Presented;
+            p0.displayed.PushBack({ FrameType::Application, 70'000 });
+            ComputeMetricsForPresent(qpc, p0, state);
+
+            // 250 ms after the last simulation start it can still be the previous frame's.
+            FrameData p1{};
+            p1.finalState = PresentResult::Presented;
+            p1.displayed.PushBack({ FrameType::Application, 2'530'000 });
+            auto p1_results = ComputeMetricsForPresent(qpc, p1, state);
+            Assert::AreEqual(size_t(1), p1_results.size());
+            AssertAreEqualWithinTolerance(252.0, p1_results[0].metrics.msPcLatency, 0.0001);
+
+            // Later than that, the latency must not count up with the clock.
+            FrameData p2{};
+            p2.finalState = PresentResult::Presented;
+            p2.displayed.PushBack({ FrameType::Application, 2'540'000 });
+            auto p2_results = ComputeMetricsForPresent(qpc, p2, state);
+            Assert::AreEqual(size_t(1), p2_results.size());
+            Assert::IsFalse(HasMetricValue(p2_results[0].metrics.msPcLatency));
+
+            // A frame with its own simulation start has no such limit.
+            FrameData p3{};
+            p3.pclSimStartTime = 3'000'000;
+            p3.finalState = PresentResult::Presented;
+            p3.displayed.PushBack({ FrameType::Application, 6'000'000 });
+            auto p3_results = ComputeMetricsForPresent(qpc, p3, state);
+            Assert::AreEqual(size_t(1), p3_results.size());
+            AssertAreEqualWithinTolerance(302.0, p3_results[0].metrics.msPcLatency, 0.0001);
+        }
+
         TEST_METHOD(PcLatency_Displayed_NoPclSim_UsesLastSimStart_ProcessPresent)
         {
             QpcConverter qpc(10'000'000, 0);

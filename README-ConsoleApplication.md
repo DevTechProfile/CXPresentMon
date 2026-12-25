@@ -123,6 +123,8 @@ For both Reflex modes, `MsPCLatency` adds the current simulation-to-display time
 to the mean of the last ten distinct PCL ping-to-simulation samples per swap chain
 (SMA10). During warm-up it uses all available samples. A displayed frame without
 a new ping reuses the mean. Before the first valid sample the metric is unavailable.
+A displayed frame without its own PCL simulation start, such as a generated frame, uses
+the previous one if it is at most 250 ms old; otherwise the metric is unavailable.
 
 ### CSV columns
 
