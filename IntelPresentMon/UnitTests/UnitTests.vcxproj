@@ -113,6 +113,7 @@
     <ClCompile Include="MetricCapabilitiesTests.cpp" />
     <ClCompile Include="MetricsCore.cpp" />
     <ClCompile Include="PcLatencyFrameGenerationTests.cpp" />
+    <ClCompile Include="DependentPresentOrderTests.cpp" />
     <ClCompile Include="PresentFrameTypeDeferralTests.cpp" />
     <ClCompile Include="IgclControlLibCompatibilityTests.cpp" />
     <ClCompile Include="TelemetryAvailabilityMergeTests.cpp" />

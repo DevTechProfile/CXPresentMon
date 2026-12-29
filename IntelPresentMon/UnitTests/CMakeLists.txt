@@ -3,6 +3,7 @@ include(PresentMonCppUnitTest)
 add_library(
     PresentMonUnitTests
     SHARED
+        DependentPresentOrderTests.cpp
         ExtremeQueue.cpp
         FixedVectorTests.cpp
         HotkeyTests.cpp

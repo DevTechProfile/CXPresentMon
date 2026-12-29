@@ -2349,8 +2349,18 @@ void PMTraceConsumer::CompletePresent(std::shared_ptr<PresentEvent> const& p)
             }
         }
 
+        // Complete the presented ones first.  Each of them also completes the earlier presents of its
+        // swap chain, in the order they were presented.
         for (auto ii = p->DependentPresents.rbegin(), ie = p->DependentPresents.rend(); ii != ie; ++ii) {
             auto p2 = *ii;
+            if (!p2->IsCompleted && p2->FinalState == PresentResult::Presented) {
+                CompletePresent(p2);
+            }
+        }
+
+        // The others complete nothing but themselves, so go through them in the order they were
+        // presented.  If the DWM present was not displayed, these are all dependent presents.
+        for (auto const& p2 : p->DependentPresents) {
             if (!p2->IsCompleted) {
                 CompletePresent(p2);
             }
